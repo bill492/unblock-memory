@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { execFile } from "node:child_process";
-import { readFileSync } from "node:fs";
 import { mkdir, writeFile } from "node:fs/promises";
 import { promisify } from "node:util";
 import { join } from "node:path";
@@ -389,27 +388,6 @@ test("the refresh fingerprint changes with every input a refresh reads", async t
     { snapshots: 0, comparisons: 60 });
 });
 
-// The worker resolves imports with plain Node, without the host's `openclaw` aliases. This
-// checkout has openclaw installed, so the worker tests above would still pass if one slipped in.
-test("the baseline worker's import graph stays free of openclaw", () => {
-  const visited = new Set<string>();
-  const pending = [new URL("../src/inside-out-store.ts", import.meta.url)];
-  for (let file = pending.pop(); file; file = pending.pop()) {
-    if (visited.has(file.href)) continue;
-    visited.add(file.href);
-    // Runtime imports only: `import type` is erased before the worker loads anything.
-    const imports = readFileSync(file, "utf8").matchAll(
-      /^(?:import|export)\s+(?!type\s)(?:[\w$*{},\s]+?\s+from\s+)?["']([^"']+)["']|\bimport\(\s*["']([^"']+)["']\s*\)/gm);
-    for (const match of imports) {
-      const specifier = match[1] ?? match[2]!;
-      assert.ok(!specifier.startsWith("openclaw"), `${file.pathname} imports ${specifier}`);
-      if (specifier.startsWith(".")) pending.push(new URL(specifier.replace(/\.js$/, ".ts"), file));
-    }
-  }
-  // json-hash is reached only through emotion-baselines, so this proves the walk is transitive.
-  assert.ok([...visited].some(href => href.endsWith("/src/json-hash.ts")), "followed the worker's transitive imports");
-});
-
 test("terminating a worker mid-transaction rolls back and releases the shared store", async t => {
   const path = join(await tempDir(t, "emotion-terminate-"), "store.sqlite");
   const db = new DatabaseSync(path);
@@ -499,18 +477,8 @@ test("a failed baseline refresh never turns a saved grading run into a failure",
   assert.equal(reportInsideOut(storePath).length, 1, "the grade stays saved");
 });
 
-test("the compiled baseline worker runs under plain Node and never imports the OpenClaw SDK", async t => {
-  const entry = new URL("../dist/src/inside-out-store.js", import.meta.url), seen = new Set<string>();
-  const visit = (url: URL) => {
-    if (seen.has(url.href)) return;
-    seen.add(url.href);
-    for (const [, specifier] of readFileSync(url, "utf8").matchAll(/(?:from|import)\s*\(?\s*["']([^"']+)["']/g)) {
-      assert.ok(!specifier!.startsWith("openclaw"), `${url.pathname} imports ${specifier}`);
-      if (specifier!.startsWith(".")) visit(new URL(specifier!, url));
-    }
-  };
-  visit(entry);
-  assert.ok(seen.size >= 3, "the worker graph includes the store, database and statistics modules");
+test("the compiled baseline worker runs under plain Node", async t => {
+  const entry = new URL("../dist/src/inside-out-store.js", import.meta.url);
   const { root, path, now } = await gradedStore(t, [{ account: "one", grades: 40, weeks: 2 }]);
   // No tsx: the worker must load compiled JavaScript exactly as an installed plugin does.
   const script = join(root, "compiled-worker.mjs");

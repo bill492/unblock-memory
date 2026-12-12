@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { getEventListeners } from "node:events";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { mkdir, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -239,20 +239,10 @@ test("a source checkout launches the .ts worker through tsx by default (only the
   assert.equal(workers.size, 0);
 });
 
-test("the compiled response worker runs under plain Node (no tsx, no .ts) and never imports the OpenClaw SDK", async t => {
-  const worker = new URL("../dist/src/response-episodes-worker.js", import.meta.url), seen = new Set<string>();
+test("the compiled response worker runs under plain Node (no tsx, no .ts)", async t => {
+  const worker = new URL("../dist/src/response-episodes-worker.js", import.meta.url);
   assert.ok(existsSync(worker), "build emits dist/src/response-episodes-worker.js");
   assert.ok(!existsSync(new URL("../dist/src/response-episodes-worker.ts", import.meta.url)));
-  const visit = (url: URL) => {
-    if (seen.has(url.href)) return;
-    seen.add(url.href);
-    for (const [, specifier] of readFileSync(url, "utf8").matchAll(/(?:from|import)\s*\(?\s*["']([^"']+)["']/g)) {
-      assert.ok(!specifier!.startsWith("openclaw"), `${url.pathname} imports ${specifier}`);
-      if (specifier!.startsWith(".")) visit(new URL(specifier!, url));
-    }
-  };
-  visit(worker);
-  assert.ok(seen.has(new URL("../dist/src/agent-transcript.js", import.meta.url).href), "the graph includes the reader");
 
   const h = await audienceDatabase(t);
   const inline = new ResponseTranscriptReader(h.databasePath, "main");

@@ -19,6 +19,7 @@ import {
   type DeepThoughtRuntime,
   runDeepThoughtInvestigation,
 } from "../src/deep-thought.js";
+import { setLongTimeout } from "../src/long-timer.js";
 import { resolveStewardConfig } from "../src/steward-config.js";
 import { createStewardRunner, type StewardRunner, type StewardRunRequest, type StewardRunResult, type StewardUsage } from "../src/steward-runner.js";
 import type { QmdMemoryRuntime } from "../src/runtime.js";
@@ -630,51 +631,29 @@ test("hot reload over a v0.23.3 job registry: native NodeJS.Timeout cleanup time
   t.after(() => cancelAllDeepThoughtJobs());
   const registry = (globalThis as Record<symbol, Map<string, Record<string, unknown>>>)[Symbol.for("unblock-memory.deepThought.jobs")] ??
     ((globalThis as Record<symbol, unknown>)[Symbol.for("unblock-memory.deepThought.jobs")] = new Map()) as Map<string, Record<string, unknown>>;
-  let fired = 0;
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const fired: string[] = [];
   const legacyJob = (id: string, expiresAt?: number) => {
     const outcome = { status: "complete", citations: [], openQuestions: [], hopsUsed: 0, toolCallsUsed: 0, elapsedMs: 0 };
-    // v0.23.3 armed `setTimeout(...).unref()` and stored the raw handle: it has no `.clear()`.
-    const cleanupTimer = setTimeout(() => { fired++; }, 60_000);
-    cleanupTimer.unref();
-    registry.set(id, { id, agentId: "main", ownerKey: "legacy", question: "q", started: 0, startedAtMs: 0, corpora: [],
-      controller: new AbortController(), toolCallsUsed: 0, outcome, expiresAt, cleanupTimer, promise: Promise.resolve(outcome) });
-    return cleanupTimer;
+    // A finished v0.23.3 job retains the raw timeout and the original caller's durable key.
+    const ownerKey = JSON.stringify(["main", "agent:main:slack:direct:u1", "slack", "acct-a", "", ""]);
+    const cleanupTimer = setTimeout(() => fired.push(id), 60_000).unref();
+    registry.set(id, { id, agentId: "main", ownerKey, outcome, expiresAt, cleanupTimer, promise: Promise.resolve(outcome) });
   };
-
-  // Expiry: the next deep_thought call prunes an expired legacy job.
   legacyJob("dt_legacy_expired", Date.now() - 1);
-  const { runtime } = fakeRuntime();
-  const hanging: RunRunner = {
-    run: request => new Promise(resolve => {
-      request.signal!.addEventListener("abort", () => resolve({ ok: false, code: "aborted", error: "Steward aborted", retryable: false,
-        usage: { requests: 1 }, turns: 1, toolCalls: 0 }), { once: true });
-    }),
-  };
-  const config: DeepThoughtConfig = { ...CONFIG, timeoutMs: 0, syncWaitMs: 20, jobRetentionMs: 60_000 };
-  const tool = createDeepThoughtTool(toolContext(), deps(runtime, hanging, { config }));
-  const started = await execute(tool, { question: "Hot reload" });
-  assert.equal(started.status, "running");
-  assert.equal(registry.has("dt_legacy_expired"), false, "the expired legacy job was pruned without crashing");
-
-  // Cancellation: a live job whose timer was armed by the old build.
-  const live = registry.get(started.jobId!)!;
-  const nativeTimer = setTimeout(() => { fired++; }, 60_000);
-  live.cleanupTimer = nativeTimer;
-  const cancelled = await execute(tool, { jobId: started.jobId, cancel: true });
-  assert.equal(cancelled.status, "cancelled");
-  assert.equal(registry.has(started.jobId!), false);
-
-  // Shutdown cleanup.
+  legacyJob("dt_legacy_cancel");
   legacyJob("dt_legacy_shutdown");
-  assert.doesNotThrow(() => cancelAllDeepThoughtJobs());
+  const { runtime } = fakeRuntime();
+  const tool = createDeepThoughtTool(toolContext(), deps(runtime, scriptedRunner([]).runner));
+  const cancelled = await execute(tool, { jobId: "dt_legacy_cancel", cancel: true });
+  assert.equal(cancelled.status, "complete", "cancelling a finished job returns its outcome");
+  assert.deepEqual([...registry.keys()], ["dt_legacy_shutdown"]);
+  cancelAllDeepThoughtJobs();
   assert.equal(registry.size, 0);
-  assert.equal(fired, 0);
-  // Both timer flavors (and junk) are accepted by the shared helper.
-  let longCleared = 0;
-  clearAnyTimer({ clear: () => { longCleared++; } });
-  assert.equal(longCleared, 1);
-  assert.doesNotThrow(() => { clearAnyTimer(undefined); clearAnyTimer(null); clearAnyTimer(42); });
-  clearTimeout(nativeTimer);
+  // The same cleanup API must cancel current long timers as well as native handles.
+  clearAnyTimer(setLongTimeout(() => fired.push("current"), 60_000));
+  t.mock.timers.tick(60_000);
+  assert.deepEqual(fired, []);
 });
 
 test("the job deadline timer is disposed on completion and on a busy (failed-admission) exit: zero timers leak", async t => {

@@ -37,6 +37,10 @@ test("the emitted OODA module graph, including lazy worker entry points, is Open
   }
   walk(new URL("../dist/src/ooda-plugin.js", import.meta.url));
   walk(new URL("../dist/src/ooda-cli.js", import.meta.url));
+  // These workers also run under plain Node without host SDK aliases.
+  walk(new URL("../dist/src/inside-out-store.js", import.meta.url));
+  walk(new URL("../dist/src/session-sync-worker.js", import.meta.url));
+  walk(new URL("../dist/src/response-episodes-worker.js", import.meta.url));
 });
 
 test("compiled OODA entry registers with both host SDKs blocked", () => {
