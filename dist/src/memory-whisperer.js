@@ -6,7 +6,7 @@ import { queryUserText } from "./response-text.js";
 import { classifySyntheticInput } from "./synthetic-input.js";
 import { selectJudgeConversation } from "./judge-context.js";
 import { prepareQueryConversation, QueryInputBudgetError } from "./query-contract.js";
-import { searchMemory, memoryPassageId } from "./memory-search.js";
+import { recallTracesToHits, searchMemory, memoryPassageId } from "./memory-search.js";
 import { startTiming, timeStage, unaccounted } from "./retrieval-timing.js";
 import { abortable, abortedByTimeout } from "./abortable.js";
 import { setImmediate as yieldTurn } from "node:timers/promises";
@@ -301,40 +301,6 @@ async function selectComplementaryHints(params) {
 const memoryHint = ({ hit, excerpt }) => ({
     source: hit.path, lines: `${hit.startLine}-${hit.endLine}`, body: excerpt,
 });
-function buildRecallHits(traces, selection) {
-    return traces.map((trace) => {
-        const { disposition, finalRank } = trace.disposition === "passed"
-            ? selection?.get(trace.passageId) ?? { disposition: "rank_limit" }
-            : { disposition: trace.disposition, finalRank: trace.finalRank };
-        return {
-            rawLeafId: trace.locator.rawLeafId,
-            passageId: trace.passageId,
-            docHash: trace.locator.docHash,
-            qmdSeq: trace.locator.qmdSeq,
-            chunkPos: trace.locator.chunkPos,
-            chunkLen: trace.locator.chunkLen,
-            corpus: trace.hit.corpus,
-            sourcePath: trace.hit.path,
-            startLine: trace.hit.startLine,
-            endLine: trace.hit.endLine,
-            targetSessionId: trace.hit.session?.sessionId,
-            extractedId: trace.hit.extracted?.id,
-            extractedRevision: trace.hit.extracted?.revision,
-            observedAtMs: trace.locator.observedAtMs,
-            observedAtBasis: trace.locator.observedAtBasis,
-            retrievalRank: trace.retrievalRank,
-            retrievalScore: trace.retrievalScore,
-            usefulnessScore: trace.usefulnessScore,
-            preBrightnessRank: trace.preBrightnessRank,
-            brightnessScore: trace.brightnessScore,
-            brightnessBoost: trace.brightnessBoost,
-            emotionSalience: trace.emotionSalience,
-            emotionBonus: trace.emotionBonus,
-            disposition,
-            finalRank,
-        };
-    });
-}
 /** Drop raw hints whose source the ready manager has since retired (no checker or no manager = all stay). */
 function activeRawHints(manager, hints) {
     const check = manager?.activeMemoryHits ?? manager?.activeFleetHits;
@@ -567,7 +533,7 @@ export function registerMemoryWhisperer(api, runtime, config, decisionModel, dia
                     minUsefulness: config.minUsefulness,
                     outcome,
                     ...recall.judgeUsage,
-                    hits: buildRecallHits(recall.traces, selection),
+                    hits: recallTracesToHits(recall.traces, (trace) => selection?.get(trace.passageId) ?? { disposition: "rank_limit" }),
                 },
             });
         };

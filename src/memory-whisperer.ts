@@ -10,13 +10,13 @@ import { queryUserText } from "./response-text.js";
 import { classifySyntheticInput, type SyntheticInputFamily, type SyntheticInputFilterConfig } from "./synthetic-input.js";
 import { selectJudgeConversation } from "./judge-context.js";
 import { prepareQueryConversation, QueryInputBudgetError, type QueryConversation, type QueryPair } from "./query-contract.js";
-import { searchMemory, memoryPassageId, type MemoryCandidateManager, type MemorySearchObservation, type RecallCandidateTrace } from "./memory-search.js";
+import { recallTracesToHits, searchMemory, memoryPassageId, type MemoryCandidateManager, type MemorySearchObservation, type RecallCandidateTrace } from "./memory-search.js";
 import { startTiming, timeStage, unaccounted } from "./retrieval-timing.js";
 import { abortable, abortedByTimeout } from "./abortable.js";
 import { setImmediate as yieldTurn } from "node:timers/promises";
 import { getSystemErrorMap } from "node:util";
 import { nonBlank, record } from "./guards.js";
-import type { RecallHitDisposition, RecallHitRecord, RecallLedgerWriter, RecallQueryOutcome } from "./recall-ledger.js";
+import type { RecallHitDisposition, RecallLedgerWriter, RecallQueryOutcome } from "./recall-ledger.js";
 import {
   guardReplayFinalize,
   hasWhispererTrigger,
@@ -489,44 +489,6 @@ type RecallLedgerSink = {
 
 type RecallSelection = { disposition: RecallHitDisposition; finalRank?: number };
 
-function buildRecallHits(
-  traces: readonly RecallCandidateTrace[],
-  selection?: ReadonlyMap<string, RecallSelection>,
-): RecallHitRecord[] {
-  return traces.map((trace) => {
-    const { disposition, finalRank }: RecallSelection = trace.disposition === "passed"
-      ? selection?.get(trace.passageId) ?? { disposition: "rank_limit" }
-      : { disposition: trace.disposition, finalRank: trace.finalRank };
-    return {
-      rawLeafId: trace.locator.rawLeafId,
-      passageId: trace.passageId,
-      docHash: trace.locator.docHash,
-      qmdSeq: trace.locator.qmdSeq,
-      chunkPos: trace.locator.chunkPos,
-      chunkLen: trace.locator.chunkLen,
-      corpus: trace.hit.corpus,
-      sourcePath: trace.hit.path,
-      startLine: trace.hit.startLine,
-      endLine: trace.hit.endLine,
-      targetSessionId: trace.hit.session?.sessionId,
-      extractedId: trace.hit.extracted?.id,
-      extractedRevision: trace.hit.extracted?.revision,
-      observedAtMs: trace.locator.observedAtMs,
-      observedAtBasis: trace.locator.observedAtBasis,
-      retrievalRank: trace.retrievalRank,
-      retrievalScore: trace.retrievalScore,
-      usefulnessScore: trace.usefulnessScore,
-      preBrightnessRank: trace.preBrightnessRank,
-      brightnessScore: trace.brightnessScore,
-      brightnessBoost: trace.brightnessBoost,
-      emotionSalience: trace.emotionSalience,
-      emotionBonus: trace.emotionBonus,
-      disposition,
-      finalRank,
-    };
-  });
-}
-
 /**
  * One admitted turn's recall progress. Any exit (an abort mid-stage included) records the ledger and renders optional
  * hints from whatever it holds, so the stages write here instead of returning.
@@ -809,7 +771,8 @@ export function registerMemoryWhisperer(
           minUsefulness: config.minUsefulness,
           outcome,
           ...recall.judgeUsage,
-          hits: buildRecallHits(recall.traces, selection),
+          hits: recallTracesToHits(recall.traces, (trace) =>
+            selection?.get(trace.passageId) ?? { disposition: "rank_limit" }),
         },
       });
     };

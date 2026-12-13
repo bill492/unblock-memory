@@ -8,7 +8,7 @@ import { DEFAULTS } from "./defaults.js";
 import { jsonResult } from "./tool-result.js";
 import { getContext } from "./tool-context.js";
 import type { WhispererDiagnostics } from "./diagnostics.js";
-import { searchMemory, type RecallCandidateTrace } from "./memory-search.js";
+import { recallTracesToHits, searchMemory, type RecallCandidateTrace } from "./memory-search.js";
 import { prepareQueryConversation, QueryInputBudgetError } from "./query-contract.js";
 import { selectJudgeConversation } from "./judge-context.js";
 import type { RetrievalObservation } from "./retrieval-telemetry.js";
@@ -169,36 +169,6 @@ function recordFallbackCall(
       provider, accountId, senderId,
     });
   } catch { /* Telemetry must never change a memory tool's output. */ }
-}
-
-function toolTraceToHits(traces: readonly RecallCandidateTrace[]): RecallHitRecord[] {
-  return traces.map((trace) => ({
-    rawLeafId: trace.locator.rawLeafId,
-    passageId: trace.passageId,
-    docHash: trace.locator.docHash,
-    qmdSeq: trace.locator.qmdSeq,
-    chunkPos: trace.locator.chunkPos,
-    chunkLen: trace.locator.chunkLen,
-    corpus: trace.hit.corpus,
-    sourcePath: trace.hit.path,
-    startLine: trace.hit.startLine,
-    endLine: trace.hit.endLine,
-    targetSessionId: trace.hit.session?.sessionId,
-    extractedId: trace.hit.extracted?.id,
-    extractedRevision: trace.hit.extracted?.revision,
-    observedAtMs: trace.locator.observedAtMs,
-    observedAtBasis: trace.locator.observedAtBasis,
-    retrievalRank: trace.retrievalRank,
-    retrievalScore: trace.retrievalScore,
-    usefulnessScore: trace.usefulnessScore,
-    preBrightnessRank: trace.preBrightnessRank,
-    brightnessScore: trace.brightnessScore,
-    brightnessBoost: trace.brightnessBoost,
-    emotionSalience: trace.emotionSalience,
-    emotionBonus: trace.emotionBonus,
-    disposition: trace.disposition === "passed" ? "returned" : trace.disposition,
-    finalRank: trace.finalRank,
-  }));
 }
 
 /** Request facts filled in as `memory_search` parsing progresses; read when its single ledger row is written. */
@@ -385,7 +355,8 @@ export function createSearchTool(
             : measurement.outcome === "empty" && search.eligible > 0 && search.rankingMode === "decision"
             ? "rejected"
             : measurement.outcome;
-          enqueueToolQuery(ledgerOutcome, search.rankingMode, toolTraceToHits(traces),
+          enqueueToolQuery(ledgerOutcome, search.rankingMode,
+            recallTracesToHits(traces, (trace) => ({ disposition: "returned", finalRank: trace.finalRank })),
             search.fallbackReason === "input_too_large" ? undefined : search.fallbackReason,
             { ...(search.inputTokens !== undefined ? { inputTokens: search.inputTokens } : {}),
               ...(search.outputTokens !== undefined ? { outputTokens: search.outputTokens } : {}) });

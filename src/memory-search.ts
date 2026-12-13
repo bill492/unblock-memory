@@ -8,7 +8,7 @@ import { judgeMemoryPassage, memoryUsefulnessRequest } from "./decision-ranking.
 import { DecisionRequestError, type TurnBudget } from "./decision-client.js";
 import { abortable } from "./abortable.js";
 import { startTiming, retrievalParts, timingFields, unaccounted, type RetrievalTimings } from "./retrieval-timing.js";
-import { parseDailyFilenameDateMs, type RecallBrightnessTrace, type RecallHitDisposition, type RecallHitLocator } from "./recall-ledger.js";
+import { parseDailyFilenameDateMs, type RecallBrightnessTrace, type RecallHitDisposition, type RecallHitLocator, type RecallHitRecord } from "./recall-ledger.js";
 
 export type CandidateSearchOptions = CorpusSearchOptions & {
   /** Stop admitting work, but let the current topic finish under the hard signal. */
@@ -95,6 +95,44 @@ export type RecallCandidateTrace = RecallBrightnessTrace & {
   disposition: RecallHitDisposition | "passed";
   finalRank?: number;
 };
+
+export function recallTracesToHits(
+  traces: readonly RecallCandidateTrace[],
+  resolvePassed: (trace: RecallCandidateTrace) => { disposition: RecallHitDisposition; finalRank?: number },
+): RecallHitRecord[] {
+  return traces.map((trace) => {
+    const { disposition, finalRank } = trace.disposition === "passed"
+      ? resolvePassed(trace)
+      : { disposition: trace.disposition, finalRank: trace.finalRank };
+    return {
+      rawLeafId: trace.locator.rawLeafId,
+      passageId: trace.passageId,
+      docHash: trace.locator.docHash,
+      qmdSeq: trace.locator.qmdSeq,
+      chunkPos: trace.locator.chunkPos,
+      chunkLen: trace.locator.chunkLen,
+      corpus: trace.hit.corpus,
+      sourcePath: trace.hit.path,
+      startLine: trace.hit.startLine,
+      endLine: trace.hit.endLine,
+      targetSessionId: trace.hit.session?.sessionId,
+      extractedId: trace.hit.extracted?.id,
+      extractedRevision: trace.hit.extracted?.revision,
+      observedAtMs: trace.locator.observedAtMs,
+      observedAtBasis: trace.locator.observedAtBasis,
+      retrievalRank: trace.retrievalRank,
+      retrievalScore: trace.retrievalScore,
+      usefulnessScore: trace.usefulnessScore,
+      preBrightnessRank: trace.preBrightnessRank,
+      brightnessScore: trace.brightnessScore,
+      brightnessBoost: trace.brightnessBoost,
+      emotionSalience: trace.emotionSalience,
+      emotionBonus: trace.emotionBonus,
+      disposition,
+      finalRank,
+    };
+  });
+}
 
 type SearchBrightnessEvidence = Pick<BrightnessScore, "normalized" | "samples" | "emotionSalience" | "emotionBonus">;
 type BrightnessEvidenceMap = Map<string, SearchBrightnessEvidence> | undefined;

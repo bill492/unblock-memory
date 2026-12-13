@@ -4,7 +4,7 @@ import { selectJudgeConversation } from "./judge-context.js";
 import { type BrightnessRecipe, type BrightnessScore } from "./memory-brightness.js";
 import { type TurnBudget } from "./decision-client.js";
 import { type RetrievalTimings } from "./retrieval-timing.js";
-import { type RecallBrightnessTrace, type RecallHitDisposition, type RecallHitLocator } from "./recall-ledger.js";
+import { type RecallBrightnessTrace, type RecallHitDisposition, type RecallHitLocator, type RecallHitRecord } from "./recall-ledger.js";
 export type CandidateSearchOptions = CorpusSearchOptions & {
     /** Stop admitting work, but let the current topic finish under the hard signal. */
     judgmentSignal?: AbortSignal;
@@ -65,6 +65,10 @@ export type RecallCandidateTrace = RecallBrightnessTrace & {
     disposition: RecallHitDisposition | "passed";
     finalRank?: number;
 };
+export declare function recallTracesToHits(traces: readonly RecallCandidateTrace[], resolvePassed: (trace: RecallCandidateTrace) => {
+    disposition: RecallHitDisposition;
+    finalRank?: number;
+}): RecallHitRecord[];
 type SearchBrightnessEvidence = Pick<BrightnessScore, "normalized" | "samples" | "emotionSalience" | "emotionBonus">;
 type BrightnessEvidenceMap = Map<string, SearchBrightnessEvidence> | undefined;
 type SearchBrightness = {

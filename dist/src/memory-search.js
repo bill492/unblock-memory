@@ -36,6 +36,40 @@ function passageDeduper() {
     };
 }
 const hashPassage = (text) => createHash("sha256").update(text).digest("hex");
+export function recallTracesToHits(traces, resolvePassed) {
+    return traces.map((trace) => {
+        const { disposition, finalRank } = trace.disposition === "passed"
+            ? resolvePassed(trace)
+            : { disposition: trace.disposition, finalRank: trace.finalRank };
+        return {
+            rawLeafId: trace.locator.rawLeafId,
+            passageId: trace.passageId,
+            docHash: trace.locator.docHash,
+            qmdSeq: trace.locator.qmdSeq,
+            chunkPos: trace.locator.chunkPos,
+            chunkLen: trace.locator.chunkLen,
+            corpus: trace.hit.corpus,
+            sourcePath: trace.hit.path,
+            startLine: trace.hit.startLine,
+            endLine: trace.hit.endLine,
+            targetSessionId: trace.hit.session?.sessionId,
+            extractedId: trace.hit.extracted?.id,
+            extractedRevision: trace.hit.extracted?.revision,
+            observedAtMs: trace.locator.observedAtMs,
+            observedAtBasis: trace.locator.observedAtBasis,
+            retrievalRank: trace.retrievalRank,
+            retrievalScore: trace.retrievalScore,
+            usefulnessScore: trace.usefulnessScore,
+            preBrightnessRank: trace.preBrightnessRank,
+            brightnessScore: trace.brightnessScore,
+            brightnessBoost: trace.brightnessBoost,
+            emotionSalience: trace.emotionSalience,
+            emotionBonus: trace.emotionBonus,
+            disposition,
+            finalRank,
+        };
+    });
+}
 async function rankHits(entries, hitOf, brightness, traceOf, signal, timings) {
     const baseline = (a, b) => hitOf(b).score - hitOf(a).score;
     const baselineOrder = traceOf ? entries.toSorted(baseline) : undefined;

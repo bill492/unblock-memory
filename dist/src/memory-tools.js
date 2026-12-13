@@ -4,7 +4,7 @@ import { Value } from "typebox/value";
 import { DEFAULTS } from "./defaults.js";
 import { jsonResult } from "./tool-result.js";
 import { getContext } from "./tool-context.js";
-import { searchMemory } from "./memory-search.js";
+import { recallTracesToHits, searchMemory } from "./memory-search.js";
 import { prepareQueryConversation, QueryInputBudgetError } from "./query-contract.js";
 import { selectJudgeConversation } from "./judge-context.js";
 import { unaccounted } from "./retrieval-timing.js";
@@ -118,35 +118,6 @@ function recordFallbackCall(fallback, active, call) {
         });
     }
     catch { /* Telemetry must never change a memory tool's output. */ }
-}
-function toolTraceToHits(traces) {
-    return traces.map((trace) => ({
-        rawLeafId: trace.locator.rawLeafId,
-        passageId: trace.passageId,
-        docHash: trace.locator.docHash,
-        qmdSeq: trace.locator.qmdSeq,
-        chunkPos: trace.locator.chunkPos,
-        chunkLen: trace.locator.chunkLen,
-        corpus: trace.hit.corpus,
-        sourcePath: trace.hit.path,
-        startLine: trace.hit.startLine,
-        endLine: trace.hit.endLine,
-        targetSessionId: trace.hit.session?.sessionId,
-        extractedId: trace.hit.extracted?.id,
-        extractedRevision: trace.hit.extracted?.revision,
-        observedAtMs: trace.locator.observedAtMs,
-        observedAtBasis: trace.locator.observedAtBasis,
-        retrievalRank: trace.retrievalRank,
-        retrievalScore: trace.retrievalScore,
-        usefulnessScore: trace.usefulnessScore,
-        preBrightnessRank: trace.preBrightnessRank,
-        brightnessScore: trace.brightnessScore,
-        brightnessBoost: trace.brightnessBoost,
-        emotionSalience: trace.emotionSalience,
-        emotionBonus: trace.emotionBonus,
-        disposition: trace.disposition === "passed" ? "returned" : trace.disposition,
-        finalRank: trace.finalRank,
-    }));
 }
 /** Records at most one recall-ledger query row per `memory_search` execution; later calls are no-ops. */
 function toolQueryRecorder(recallLedger, active, decisionModel, identity, request) {
@@ -295,7 +266,7 @@ export function createSearchTool(runtime, ctx, decisionModel, retrieval, diagnos
                         : measurement.outcome === "empty" && search.eligible > 0 && search.rankingMode === "decision"
                             ? "rejected"
                             : measurement.outcome;
-                    enqueueToolQuery(ledgerOutcome, search.rankingMode, toolTraceToHits(traces), search.fallbackReason === "input_too_large" ? undefined : search.fallbackReason, { ...(search.inputTokens !== undefined ? { inputTokens: search.inputTokens } : {}),
+                    enqueueToolQuery(ledgerOutcome, search.rankingMode, recallTracesToHits(traces, (trace) => ({ disposition: "returned", finalRank: trace.finalRank })), search.fallbackReason === "input_too_large" ? undefined : search.fallbackReason, { ...(search.inputTokens !== undefined ? { inputTokens: search.inputTokens } : {}),
                         ...(search.outputTokens !== undefined ? { outputTokens: search.outputTokens } : {}) });
                 }
                 return formatSearchResponse(search);
