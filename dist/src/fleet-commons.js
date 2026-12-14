@@ -733,7 +733,8 @@ async function projectSync(options, db, prepared, store, origin, generation, inl
             const date = new Date(entry.updatedAt).toISOString();
             return { path: fleetCommonsPath(entry), title: entry.title, content: entry.body, createdAt: date, modifiedAt: date };
         });
-        // Owes and runs the verified `removed` purge BEFORE `feed_digest` acknowledges the withdrawal below.
+        // Owes and runs the verified purge (`removed` for a withdrawal, `superseded` for upserts only) BEFORE `feed_digest`
+        // acknowledges the withdrawal below.
         await syncProjectedOwingPurge(store, FLEET_COMMONS_COLLECTION, documents, {
             embed: inlineEmbed, chunkStrategy: "semantic", cleanup: true, ...(options.signal ? { signal: options.signal } : {}),
         });

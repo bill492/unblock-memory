@@ -90,10 +90,22 @@ function sameFile(left, right) {
     const a = statSync(left, { throwIfNoEntry: false }), b = statSync(right, { throwIfNoEntry: false });
     return !!a && !!b && a.dev === b.dev && a.ino === b.ino;
 }
+/**
+ * A failed commit-triggered session sync (e.g. a purge that could not certify because a reader held the WAL) retries
+ * after `syncRetryMs`, doubling per consecutive failure up to `syncRetryMaxMs`.
+ */
+const SYNC_RETRY_MS = 250;
+const MAX_SYNC_RETRY_MS = 30_000;
 export function resolveOodaConfig(host, raw = host.pluginConfig) {
-    const { stateDir: configuredState, indexFile, syncIntervalMs, wakeDeadlineMs = HOST_PROMPT_HOOK_TIMEOUT_MS, embeddings, lanes: laneConfig, legacyImport: legacy, sessionRecall, ...full } = raw;
+    const { stateDir: configuredState, indexFile, syncIntervalMs, wakeDeadlineMs = HOST_PROMPT_HOOK_TIMEOUT_MS, embeddings, lanes: laneConfig, syncRetryMs = SYNC_RETRY_MS, syncRetryMaxMs = Math.max(MAX_SYNC_RETRY_MS, Number(syncRetryMs)), legacyImport: legacy, sessionRecall, ...full } = raw;
     if (typeof wakeDeadlineMs !== "number" || !Number.isSafeInteger(wakeDeadlineMs) || wakeDeadlineMs < 0) {
         throw new Error("Invalid Unblock Memory OODA wakeDeadlineMs");
+    }
+    if (typeof syncRetryMs !== "number" || !Number.isSafeInteger(syncRetryMs) || syncRetryMs < 1) {
+        throw new Error("Invalid Unblock Memory OODA syncRetryMs");
+    }
+    if (typeof syncRetryMaxMs !== "number" || !Number.isSafeInteger(syncRetryMaxMs) || syncRetryMaxMs < syncRetryMs) {
+        throw new Error("Invalid Unblock Memory OODA syncRetryMaxMs");
     }
     const configuredLanes = laneConfig ?? lanes.slice(0, 3);
     if (!Array.isArray(configuredLanes) || !configuredLanes.every((lane) => lanes.some(valid => valid === lane))) {
@@ -163,5 +175,6 @@ export function resolveOodaConfig(host, raw = host.pluginConfig) {
     const sessionCorpus = config.corpora.find(corpus => corpus.kind === "sessions");
     const intervalMs = typeof syncIntervalMs === "number" && Number.isSafeInteger(syncIntervalMs) && syncIntervalMs >= 0
         ? syncIntervalMs : (sessionCorpus?.syncIntervalMinutes ?? 0) * 60_000;
-    return { env, config, lanes: [...new Set(configuredLanes)], intervalMs, wakeDeadlineMs, embeddings: embeddings !== false, legacyImport, scopeFor };
+    return { env, config, lanes: [...new Set(configuredLanes)], intervalMs, wakeDeadlineMs,
+        syncRetry: { initialMs: syncRetryMs, maxMs: syncRetryMaxMs }, embeddings: embeddings !== false, legacyImport, scopeFor };
 }

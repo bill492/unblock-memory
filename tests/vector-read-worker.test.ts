@@ -75,7 +75,7 @@ test("purge retires the live reader before truncating the WAL", async t => {
   const { dbPath, store, scan, workers } = await fixture(t);
   await scanVectorInWorker(dbPath, scan);
   assert.ok((await stat(dbPath + "-wal")).size > 0);
-  const purge = await purgeQmdStore(store, "removed", 0, true);
+  const purge = await purgeQmdStore(store, "removed", 0, "removed");
   assert.equal(purge.completed, true);
   assert.equal(workers[0]!.threadId, -1);
   assert.equal((await stat(dbPath + "-wal")).size, 0);

@@ -21,7 +21,11 @@ still work. The default plugin databases are `unblock-memory/qmd.sqlite` and
 transcript database is read-only to the plugin. Use `memory_sync_status` to
 check background projection; `memory_diagnostics` reports the active settings.
 Set `wakeDeadlineMs` to change the Whisperer budget (default 15,000 ms;
-`0` leaves it unlimited).
+`0` leaves it unlimited). A failed background session sync (for example, a
+secure purge that cannot certify while a reader holds the WAL) retries after
+`syncRetryMs` (default 250 ms), doubling per consecutive failure up to
+`syncRetryMaxMs` (default 30,000 ms). New transcript commits do not bypass
+the backoff.
 
 OODA exposes all 21 memory tools, including Curation, Review, and Deep Thought.
 Steward, extraction, response auditing, Inside Out, and Fleet Commons schedules

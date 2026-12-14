@@ -113,16 +113,16 @@ async function spiedStore(cleaned: { inactive?: number; content?: number } = {})
   return { store, maintenance: { internal } as Pick<QMDStore, "internal">, calls };
 }
 
-test("superseded purges compact FTS before certifying when content was cleaned or debt is retried", async () => {
-  for (const [cleaned, retry, expected] of [
+test("superseded purges compact FTS before certifying when content was cleaned or debt owes compaction", async () => {
+  for (const [cleaned, owed, expected] of [
     [1, false, ["optimize", "checkpoint"]],
-    [0, true, ["optimize", "checkpoint"]],
+    [0, "superseded", ["optimize", "checkpoint"]],
     [0, false, ["checkpoint"]],
   ] as const) {
     const { store, maintenance, calls } = await spiedStore({ content: cleaned });
     try {
-      assert.deepEqual(await purgeQmdStore(maintenance, "superseded", 0, retry), { cleaned, completed: true });
-      assert.deepEqual(calls, expected, `cleaned=${cleaned} retry=${retry}`);
+      assert.deepEqual(await purgeQmdStore(maintenance, "superseded", 0, owed), { cleaned, completed: true });
+      assert.deepEqual(calls, expected, `cleaned=${cleaned} owed=${owed}`);
     } finally {
       await store.close();
     }
@@ -132,7 +132,7 @@ test("superseded purges compact FTS before certifying when content was cleaned o
 test("a retried removed purge that deletes 0 rows still runs FTS optimize, VACUUM and the WAL checkpoint", async () => {
   const { store, maintenance, calls } = await spiedStore();
   try {
-    assert.deepEqual(await purgeQmdStore(maintenance, "removed", 0, true), { cleaned: 0, completed: true });
+    assert.deepEqual(await purgeQmdStore(maintenance, "removed", 0, "removed"), { cleaned: 0, completed: true });
     assert.deepEqual(calls, ["optimize", "vacuum", "checkpoint"]);
   } finally {
     await store.close();

@@ -39,8 +39,8 @@ import { oodaCancelMethod, oodaRpcMethods } from "./ooda-rpc-methods.js";
 import { normalizeOodaToolInput, oodaToolSchema } from "./ooda-tool-schema.js";
 import { buildMemoryWhispererOptions, canonicalSkillCatalog, createRecallTelemetry } from "./host-wiring.js";
 const COMMIT_COALESCE_MS = 50;
-const SYNC_RETRY_MS = 250;
-const MAX_SYNC_RETRY_MS = 30_000;
+/** Node's timer ceiling (2^31 - 1 ms): a longer delay fires after 1 ms (`TimeoutOverflowWarning`), spinning the queue. */
+const MAX_TIMER_MS = 2_147_483_647;
 function wakeSurface(lane) {
     return lane === "cron" || lane === "heartbeat" || lane === "subagent" ? lane : "user";
 }
@@ -56,7 +56,7 @@ function peopleSighting(principal) {
 }
 /** Coalesces transcript commits into debounced People identity writes and backed-off session sync passes. */
 function createCommitCoalescer(deps) {
-    const { agentId, stores, runtime, runtimeInit, sessionSyncEnabled, signal, logger, warn } = deps;
+    const { agentId, stores, runtime, runtimeInit, sessionSyncEnabled, retry, signal, logger, warn } = deps;
     const pendingPeople = new Map();
     let scheduled;
     let requestedEpoch = 0;
@@ -84,12 +84,12 @@ function createCommitCoalescer(deps) {
         if (requestSync && sessionSyncEnabled) {
             requestedEpoch++;
             if (sync.status === "idle")
-                sync = { status: "owed", retryAt: 0, retryDelayMs: SYNC_RETRY_MS };
+                sync = { status: "owed", retryAt: 0, retryDelayMs: retry.initialMs };
         }
         if (scheduled || (!pendingPeople.size && sync.status !== "owed"))
             return;
         const afterMs = !pendingPeople.size && sync.status === "owed"
-            ? Math.max(COMMIT_COALESCE_MS, sync.retryAt - performance.now()) : COMMIT_COALESCE_MS;
+            ? Math.min(MAX_TIMER_MS, Math.max(COMMIT_COALESCE_MS, sync.retryAt - performance.now())) : COMMIT_COALESCE_MS;
         scheduled = setTimeout(() => {
             scheduled = undefined;
             if (signal.aborted)
@@ -111,7 +111,7 @@ function createCommitCoalescer(deps) {
                 }).catch(warn).finally(() => {
                     sync = succeeded && requestedEpoch === epoch ? { status: "idle" }
                         : { status: "owed", retryAt: succeeded ? 0 : performance.now() + retryDelayMs,
-                            retryDelayMs: succeeded ? SYNC_RETRY_MS : Math.min(MAX_SYNC_RETRY_MS, retryDelayMs * 2) };
+                            retryDelayMs: succeeded ? retry.initialMs : Math.min(retry.maxMs, retryDelayMs * 2) };
                     queue(false);
                 });
                 sync = { status: "running", done };
@@ -347,7 +347,7 @@ function instance(host, settings, diagnostics) {
     const coalescer = createCommitCoalescer({
         agentId: env.agentId, stores, runtime, runtimeInit: i,
         sessionSyncEnabled: config.corpora.some(corpus => corpus.kind === "sessions"),
-        signal, logger: host.logger, warn,
+        retry: settings.syncRetry, signal, logger: host.logger, warn,
     });
     function start() {
         disposers.push(host.transcripts.onCommitted(({ kind, principal }) => {

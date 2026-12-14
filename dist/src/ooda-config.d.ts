@@ -26,6 +26,10 @@ export declare function resolveOodaConfig(host: ConfigHost, raw?: Record<string,
     lanes: TurnLane[];
     intervalMs: number;
     wakeDeadlineMs: number;
+    syncRetry: {
+        initialMs: number;
+        maxMs: number;
+    };
     embeddings: boolean;
     legacyImport: LegacyImport | undefined;
     scopeFor: (callerId: string | undefined) => {

@@ -34,6 +34,21 @@ function truncateWal(db) {
     const busy = Number(row?.busy ?? 0), log = Number(row?.log ?? -1), checkpointed = Number(row?.checkpointed ?? -1);
     return busy === 0 && (log < 0 || checkpointed >= log);
 }
+const VECTOR_TABLE_SQL = "SELECT 1 FROM sqlite_schema WHERE name = 'vectors_vec'";
+/**
+ * QMD's `cleanupOrphanedVectors` returns 0 whenever `vectors_vec` is unusable, while verification probes the
+ * `content_vectors` rows directly. With no `vectors_vec` table at all, no embedding payload exists: orphan rows are bare
+ * chunk metadata, so erase them here instead of failing verification forever. With a `vectors_vec` table this connection
+ * cannot open (sqlite-vec not loadable), the embedding payload is unreachable: the rows stay and the purge fails closed
+ * until sqlite-vec is available again, its debt marked compacted so those retries never rewrite the database.
+ */
+function cleanupVectors(internal) {
+    const cleaned = internal.cleanupOrphanedVectors();
+    if (cleaned > 0 || !exists(internal.db, ORPHAN_VECTORS_SQL) || exists(internal.db, VECTOR_TABLE_SQL))
+        return cleaned;
+    return Number(internal.db.prepare(`DELETE FROM content_vectors
+    WHERE NOT EXISTS (SELECT 1 FROM documents d WHERE d.hash = content_vectors.hash AND d.active = 1)`).run().changes);
+}
 function verify(db, cleaned) {
     if (hasInactiveDocuments(db))
         return { cleaned, completed: false, reason: "inactive_documents_remain" };
@@ -49,36 +64,57 @@ function optimizeFts(db) {
     db.exec("INSERT INTO documents_fts(documents_fts) VALUES('optimize')");
 }
 /**
- * Hard-delete inactive documents and every orphan, then compact FTS and VACUUM when anything was cleaned or when
- * `retry` (pre-existing debt: an interrupted earlier purge may have deleted the rows but not compacted). Always
- * verifies that no tombstone or orphan vector remains and truncates the WAL before certifying.
+ * Hard-delete inactive documents and every orphan. Compaction runs at most once per debt: FTS optimize when anything
+ * was cleaned or compaction is `owed`; VACUUM only when this purge hard-deleted documents (withdrawn or deleted
+ * plaintext) or `removed` debt still owes it (an interrupted earlier purge may have deleted the rows but not compacted).
+ * Orphan content or vectors alone are superseded residue, which FTS optimize plus `secure_delete` erase. Always verifies
+ * that no tombstone or orphan vector remains and truncates the WAL before certifying.
  */
-export function cleanupRemovedDocuments(store, changedDocuments = 0, retry = false) {
+export function cleanupRemovedDocuments(store, changedDocuments = 0, owed = false) {
     const { internal } = store;
     internal.db.exec("PRAGMA secure_delete = ON");
-    const cleaned = changedDocuments + internal.deleteInactiveDocuments() + internal.cleanupOrphanedVectors() +
-        internal.cleanupOrphanedContent();
-    if (cleaned > 0 || retry) {
+    const removed = changedDocuments + internal.deleteInactiveDocuments();
+    const cleaned = removed + cleanupVectors(internal) + internal.cleanupOrphanedContent();
+    if (cleaned > 0 || owed)
         optimizeFts(internal.db);
+    if (removed > 0 || owed === "removed")
         internal.vacuumDatabase();
-    }
     return verify(internal.db, cleaned);
 }
 /**
  * Securely purge content and vectors no live document references (e.g. a projection replaced in place), compacting
- * FTS when anything was cleaned or `retry`. The WAL still holds the superseded pages until it is checkpointed, so this
- * mode verifies and truncates it too.
+ * FTS when anything was cleaned or compaction is `owed`. The WAL still holds the superseded pages until it is
+ * checkpointed, so this mode verifies and truncates it too.
  */
-export function cleanupSupersededContent(store, retry = false) {
+export function cleanupSupersededContent(store, owed = false) {
     store.internal.db.exec("PRAGMA secure_delete = ON");
-    const cleaned = store.internal.cleanupOrphanedVectors() + store.internal.cleanupOrphanedContent();
-    if (cleaned > 0 || retry)
+    const cleaned = cleanupVectors(store.internal) + store.internal.cleanupOrphanedContent();
+    if (cleaned > 0 || owed)
         optimizeFts(store.internal.db);
     return verify(store.internal.db, cleaned);
 }
+/**
+ * Records, on the connection that just compacted, that these debt rows (`unblock_memory_purge_debt`, owned by
+ * `qmd-purge-debt.ts`) owe no further compaction: a retry only re-verifies and truncates the WAL. Only a purge that could
+ * not certify marks them (a certified one releases them), and never after the WAL truncation it certified.
+ */
+function markDebtCompacted(db, tokens) {
+    if (!tokens.length)
+        return;
+    db.prepare("UPDATE unblock_memory_purge_debt SET compacted = 1 WHERE token IN (SELECT value FROM json_each(?))")
+        .run(JSON.stringify(tokens));
+}
 function runMaintenance(store, task) {
-    return task.mode === "removed" ? cleanupRemovedDocuments(store, task.changedDocuments, task.retry)
-        : cleanupSupersededContent(store, task.retry);
+    const outcome = task.mode === "removed" ? cleanupRemovedDocuments(store, task.changedDocuments, task.owed)
+        : cleanupSupersededContent(store, task.owed);
+    if (!outcome.completed) {
+        // Best effort: a busy write lock must not mask the real failure; unmarked debt just compacts again on retry.
+        try {
+            markDebtCompacted(store.internal.db, task.tokens);
+        }
+        catch { /* The purge's own reason wins. */ }
+    }
+    return outcome;
 }
 /** Published code runs the compiled `.js` sibling; under tsx only the `.ts` source exists (see `resolveWorkerSpec`). */
 const workerEntry = () => resolveWorkerSpec(new URL("./qmd-purge-worker.ts", import.meta.url));
@@ -100,8 +136,8 @@ function spawnPurge(task) {
  * Production (compiled `.js`) always uses the worker and propagates its failures. Only a tsx source checkout whose
  * worker cannot even start (an exotic harness without the loader) falls back to the caller's connection.
  */
-export function purgeQmdStore(store, mode, changedDocuments = 0, retry = false) {
-    const task = { mode, changedDocuments, retry };
+export function purgeQmdStore(store, mode, changedDocuments = 0, owed = false, tokens = []) {
+    const task = { mode, changedDocuments, owed, tokens: [...tokens] };
     const dbPath = store.internal.dbPath;
     if (typeof dbPath !== "string" || !dbPath || dbPath === ":memory:" || dbPath.startsWith("file::memory:") ||
         !existsSync(dbPath)) {

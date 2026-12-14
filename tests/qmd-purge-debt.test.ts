@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, unlink, writeFile } from "node:fs/promises";
+import { mkdir, readFile, stat, unlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
@@ -30,6 +30,14 @@ async function deletedFixture(t: AfterContext, marker: string) {
   await unlink(file);
   const update = await store.update();
   return { root, dbPath, store, changed: update.updated + update.removed };
+}
+
+async function markerIn(dbPath: string, marker: string): Promise<boolean> {
+  for (const suffix of ["", "-wal", "-shm"]) {
+    try { if ((await readFile(`${dbPath}${suffix}`)).includes(Buffer.from(marker))) return true; }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+  }
+  return false;
 }
 
 /**
@@ -86,19 +94,57 @@ test("busy WAL keeps durable purge debt; it survives a reopen and clears only af
   }
 });
 
-test("orphan vectors that the worker's connection cannot clean fail the purge as incomplete", async (t) => {
+test("orphan vector rows with no vectors_vec table are erased, so their debt certifies instead of retrying forever", async (t) => {
   const { store } = await deletedFixture(t, "orphanvectormarker");
+  const orphans = () => Number((store.internal.db.prepare("SELECT COUNT(*) n FROM content_vectors").get() as { n: number }).n);
   try {
-    // No `vectors_vec` table on this index, so QMD's `cleanupOrphanedVectors` degrades to a no-op exactly as it does
-    // when sqlite-vec is missing on the worker connection: the orphan row survives.
+    // No `vectors_vec` table on this index, so QMD's `cleanupOrphanedVectors` returns 0 while verification still sees the
+    // `content_vectors` row: no embedding payload exists anywhere, only the orphan chunk metadata.
+    assert.equal(store.internal.db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'vectors_vec'").get(), undefined);
     store.internal.db.prepare(`INSERT INTO content_vectors(hash, seq, pos, model, embedded_at)
       VALUES('deadbeef-orphan', 0, 0, 'test', '2026-01-01')`).run();
-    const outcome = await purgeQmdStore(store, "removed");
-    assert.equal(outcome.completed, false);
-    assert.equal(outcome.reason, "orphan_vectors_remain");
     recordPurgeDebt(store.internal.db, "superseded");
-    await assert.rejects(purgeWithDebt(store, "superseded"), /orphan_vectors_remain/u);
-    assert.ok(readPurgeDebt(store.internal.db), "orphan vectors keep the debt");
+    await purgeWithDebt(store, "superseded");
+    assert.equal(orphans(), 0, "the orphan metadata row was erased");
+    assert.equal(readPurgeDebt(store.internal.db), undefined, "the purge certified and released its debt");
+  } finally {
+    await store.close();
+  }
+});
+
+const walBytes = async (dbPath: string) => (await stat(`${dbPath}-wal`).catch(() => ({ size: 0 }))).size;
+
+test("a busy-WAL retry only re-verifies: VACUUM runs once per debt, and the reader leaving certifies it", async (t) => {
+  const marker = "walretryvacuumoncemarker";
+  const { root, dbPath, store, changed } = await deletedFixture(t, marker);
+  const { db } = store.internal;
+  // A concurrent reader on its own connection (QMD's library, so it shares POSIX locks) pins the WAL; the caller's
+  // connection stays free to observe and write its debt.
+  const reader = await createStore({ dbPath,
+    config: { collections: { memory: { path: join(root, "memory"), pattern: "**/*.md" } } } });
+  const release = holdReader(reader);
+  try {
+    // The pinned reader keeps the WAL from restarting, so every frame a purge writes appends to it.
+    await assert.rejects(purgeWithDebt(store, "removed", changed), /wal_checkpoint_busy/u);
+    assert.equal(readPurgeDebt(db)?.mode, "removed", "the uncertified withdrawal keeps its debt");
+    const imageBytes = Number((db.prepare("PRAGMA page_count").get() as { page_count: number }).page_count) *
+      Number((db.prepare("PRAGMA page_size").get() as { page_size: number }).page_size);
+    for (let retry = 0; retry < 2; retry++) {
+      const before = await walBytes(dbPath);
+      await assert.rejects(purgeWithDebt(store, "superseded"), /wal_checkpoint_busy/u);
+      const written = await walBytes(dbPath) - before;
+      // A VACUUM rewrites every page of the database into the WAL; re-verification writes a few pages at most.
+      assert.ok(written < imageBytes / 2, `retry ${retry} wrote ${written} WAL bytes for a ${imageBytes}-byte database`);
+    }
+    assert.equal(readPurgeDebt(db)?.mode, "removed", "retries never certify while the WAL is pinned");
+  } finally {
+    release();
+    await reader.close();
+  }
+  try {
+    await purgeWithDebt(store, "superseded");
+    assert.equal(readPurgeDebt(db), undefined, "the first retry after the reader leaves certifies the debt");
+    assert.equal(await markerIn(dbPath, marker), false, "the deleted plaintext is gone from the database and its WAL");
   } finally {
     await store.close();
   }
@@ -617,6 +663,91 @@ test("a cleanup-only projection withdrawal (already-inactive extraction, zero de
     assert.equal(residue(), 0, "zero FTS blocks still contain the withdrawn token");
   } finally {
     await qmd.close();
+  }
+});
+
+/**
+ * Leaves free pages behind (a scratch table filled, then dropped, outside any purge debt). A VACUUM rebuilds the file
+ * and always empties the freelist, so free pages surviving a purge prove it did not rewrite the database.
+ */
+function leaveFreePages(db: QMDStore["internal"]["db"]): number {
+  db.exec("CREATE TABLE scratch_free_pages(blob BLOB); INSERT INTO scratch_free_pages VALUES(zeroblob(256 * 1024)); DROP TABLE scratch_free_pages");
+  return freePages(db);
+}
+const freePages = (db: QMDStore["internal"]["db"]) =>
+  Number((db.prepare("PRAGMA freelist_count").get() as { freelist_count: number }).freelist_count);
+
+test("an upsert-only projected sync settles to the superseded purge (no VACUUM); a withdrawal still VACUUMs", async (t) => {
+  const marker = "zqxsupersededupsert";
+  const { qmd, db, sync, residue, record } = await extractedFixture(t, marker);
+  const store = { internal: qmd.internal, syncProjectedCollection: sync };
+  // Production stores run `secure_delete` on the mutating connection; only then may a rewrite skip the VACUUM.
+  db.exec("PRAGMA secure_delete = ON");
+  try {
+    await syncExtractedIndex(store, [record]);
+    assert.ok(residue() > 0, "the first body is indexed");
+    // An in-place rewrite of the same extraction (same path): ordinary superseding content, nothing withdrawn.
+    const free = leaveFreePages(db);
+    assert.ok(free > 0);
+    const rewritten = await syncExtractedIndex(store, [{ ...record, text: "the launch was rescheduled" }]);
+    assert.deepEqual([rewritten.upserted, rewritten.retracted], [1, 0]);
+    assert.equal(readPurgeDebt(db), undefined, "the superseded purge certified the rewrite");
+    assert.equal(residue(), 0, "the superseded body's FTS tokens are still erased");
+    assert.ok(freePages(db) > 0, "the upsert did not VACUUM the database");
+    assert.equal(await markerIn(qmd.internal.dbPath, marker), false, "the superseded body is gone from the file and its WAL");
+    // A real withdrawal keeps the full `removed` erasure.
+    leaveFreePages(db);
+    const withdrawn = await syncExtractedIndex(store, []);
+    assert.equal(withdrawn.retracted, 1);
+    assert.equal(readPurgeDebt(db), undefined);
+    assert.equal(freePages(db), 0, "the withdrawal VACUUMed the database");
+    // Without `secure_delete`, freed FTS pages could keep the old plaintext in the freelist: a rewrite keeps the VACUUM.
+    db.exec("PRAGMA secure_delete = OFF");
+    await syncExtractedIndex(store, [record]);
+    leaveFreePages(db);
+    await syncExtractedIndex(store, [{ ...record, text: "the launch was rescheduled" }]);
+    assert.equal(readPurgeDebt(db), undefined);
+    assert.equal(freePages(db), 0, "a rewrite without secure_delete VACUUMed the database");
+  } finally {
+    await qmd.close();
+  }
+});
+
+test("a session reconcile that changes nothing owes no purge; one that only rewrites owes no VACUUM", async (t) => {
+  const { backing, manager } = await sessionFixture(t);
+  const { db } = backing.internal;
+  // The factory store skips `enableSecureDelete`; a native one has it, which lets a rewrite skip the VACUUM.
+  db.exec("PRAGMA secure_delete = ON");
+  try {
+    await manager.start();
+    await manager.syncSessions();
+    assert.equal(readPurgeDebt(db), undefined);
+    assert.ok(await markerIn(backing.dbPath, "Fenced session content"), "the original transcript is indexed");
+    // A full reconcile replaces the whole projection under `removed` debt, but withdraws nothing here.
+    leaveFreePages(db);
+    await manager.syncSessions(true);
+    assert.equal(readPurgeDebt(db), undefined);
+    assert.ok(freePages(db) > 0, "a 0-change reconcile did not VACUUM the database");
+    // Rewrite the session, replacing its only message: the reconcile upserts its document in place.
+    using agent = new DatabaseSync(join(dirname(backing.dbPath), "openclaw-agent.sqlite"));
+    agent.prepare("UPDATE transcript_rewrite_watermarks SET generation = 'generation-2' WHERE session_id = 'fenced'").run();
+    agent.prepare("INSERT INTO transcript_events VALUES ('fenced', 2, ?, 4000)").run(JSON.stringify({
+      type: "message", message: { role: "assistant", content: "Rewritten projection" } }));
+    agent.prepare("UPDATE session_transcript_active_events SET event_seq = 2 WHERE session_id = 'fenced'").run();
+    const rewritten = await manager.syncSessions(true);
+    assert.equal(rewritten.updated, 1);
+    assert.equal(readPurgeDebt(db), undefined, "the superseded purge certified the rewrite");
+    assert.ok(freePages(db) > 0, "an upsert-only reconcile did not VACUUM the database");
+    assert.equal(await markerIn(backing.dbPath, "Fenced session content"), false,
+      "the rewritten-away transcript is gone from the file and its WAL");
+    // The session disappears: its retraction is a genuine withdrawal.
+    agent.exec("DELETE FROM session_windows WHERE session_id = 'fenced'");
+    const removed = await manager.syncSessions(true);
+    assert.equal(removed.removed, 1);
+    assert.equal(readPurgeDebt(db), undefined);
+    assert.equal(freePages(db), 0, "the withdrawal VACUUMed the database");
+  } finally {
+    await manager.close();
   }
 });
 

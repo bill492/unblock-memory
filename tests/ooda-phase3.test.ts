@@ -654,6 +654,29 @@ test("a failed admitted sync retries the owed OODA commit with no periodic inter
   assert.match(JSON.stringify(result.results), /indigo metronome/u);
 });
 
+test("syncRetryMs and syncRetryMaxMs configure the failed commit-sync backoff", async t => {
+  const h = await oodaMemory(t, { syncIntervalMs: 0, syncRetryMs: 600, syncRetryMaxMs: 600 });
+  await h.service.start();
+  await eventually(() => h.call("memory_sync_status"), receipt => receipt.status === "completed");
+  const starts: number[] = [];
+  const sync = QmdMemoryManager.prototype.syncSessions;
+  t.mock.method(QmdMemoryManager.prototype, "syncSessions", async function (this: QmdMemoryManager, ...args: Parameters<typeof sync>) {
+    starts.push(performance.now());
+    if (starts.length <= 2) throw new Error("purge could not certify yet");
+    return sync.apply(this, args);
+  });
+  h.commit(h.main.context.sessionKey, h.main.context.principal, "Remember the cobalt escapement.");
+  await eventually(() => h.call("memory_sync_status"), receipt => receipt.status === "failed");
+  await eventually(() => h.call("memory_sync_status"), receipt => receipt.status === "completed" && receipt.failed === 0);
+  assert.equal(starts.length, 3);
+  assert.ok(starts[1]! - starts[0]! >= 600, "the first retry waits the configured syncRetryMs");
+  assert.ok(starts[2]! - starts[1]! >= 600, "the doubled backoff is capped at syncRetryMaxMs, not below it");
+  assert.ok(starts[2]! - starts[1]! < 2400, "the doubled backoff never exceeds syncRetryMaxMs");
+  for (const invalid of [{ syncRetryMs: 0 }, { syncRetryMs: 1.5 }, { syncRetryMs: 500, syncRetryMaxMs: 499 }]) {
+    assert.throws(() => resolveOodaConfig({ ...h.host, pluginConfig: { ...h.host.pluginConfig, ...invalid } }), /syncRetry/u);
+  }
+});
+
 test("a throwing OODA disposer does not skip later cleanup or strand the replacement", async t => {
   const h = await oodaMemory(t);
   const subscribe = h.host.transcripts.onCommitted.bind(h.host.transcripts);

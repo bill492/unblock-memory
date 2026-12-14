@@ -87,7 +87,8 @@ import { memoryPassageId, SESSION_HIT_HASH, type SessionHashHit } from "./memory
 import type { QmdPurgeMode } from "./qmd-purge-worker.js";
 import type { ClusterReadRequest } from "./cluster-read-worker.js";
 import { createWorkerTracker, openWorkerReader, resolveWorkerSpec } from "./worker-threads.js";
-import { ensureMaintenanceTable, mutateOwingPurge, purgeWithDebt, recordPurgeDebt, updateOwingPurge, type MaintenanceStore } from "./qmd-purge-debt.js";
+import { ensureMaintenanceTable, mutateOwingPurge, projectionFootprint, projectionPurgeMode, purgeWithDebt, recordPurgeDebt,
+  updateOwingPurge, type MaintenanceStore, type ProjectionFootprint } from "./qmd-purge-debt.js";
 import { prepareOodaCollections, type LegacyImport } from "./qmd-legacy-import.js";
 import type { TranscriptSourceDescriptor } from "./transcript-source.js";
 import { readOodaSessionEvents } from "./events-reader.js";
@@ -360,7 +361,8 @@ async function pruneStaleCollections(
     if (count > 0) recordPurgeDebt(db, "removed");
     return count;
   }).immediate();
-  await purgeWithDebt(store, "removed", removed);
+  // Pruning nothing withdraws nothing: leftover residue alone owes only the superseded purge (tombstones escalate it).
+  await purgeWithDebt(store, removed > 0 ? "removed" : "superseded", removed);
   return removed;
 }
 
@@ -1368,6 +1370,10 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
     const analysis = store as Partial<AnalysisStore>;
     let purged = false;
     let attemptedWrite = false;
+    // Documents this batch actually withdrew (retracted or replaced away), as QMD reported them.
+    let withdrawn = 0;
+    // Only a full replace can silently hard-delete residue: its footprint, measured under its write lock.
+    let replaceFootprint: { before: ProjectionFootprint; after: ProjectionFootprint } | undefined;
     const purge = async () => {
       if (analysis.internal) await purgeWithDebt(analysis as MaintenanceStore, "superseded");
       purged = true;
@@ -1386,14 +1392,20 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
         if (purged && result !== undefined) await this.#refreshIndexStatus(store);
         return result;
       }, signal),
-      // A replace can hard-delete pre-existing residue even if its document counts don't change.
+      // The batch owes `mode` (a replace or retraction: `removed`) before it mutates, then settles to what it actually did:
+      // an upsert-only batch owes the superseded purge, a no-op nothing. A replace can still hard-delete pre-existing
+      // residue even if its document counts don't change, which keeps it `removed` (see `projectionPurgeMode`);
+      // incremental upserts and retractions report every change, so they skip the full-table footprint scans.
       mutateBatch: async (mode, apply) => {
         attemptedWrite = true;
+        withdrawn = 0;
+        replaceFootprint = undefined;
+        const db = analysis.internal?.db;
         let changedDocuments: number | undefined;
         let failed = true;
         try {
-          changedDocuments = await mutateOwingPurge(analysis.internal?.db, mode, apply,
-            count => count !== undefined && (mode === "removed" || count > 0));
+          changedDocuments = await mutateOwingPurge(db, mode, apply, count => count !== undefined &&
+            projectionPurgeMode(db!, { written: count - withdrawn, withdrawn }, replaceFootprint));
           failed = false;
           return changedDocuments;
         } finally {
@@ -1408,12 +1420,14 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
       },
       retract: async (path) => {
         const { deactivated } = await store.retractDocument(collection, path);
+        if (deactivated) withdrawn += 1;
         return deactivated;
       },
       replace: async (documents, signal, expectedGeneration) => {
         // `cleanup: true` may retract (and hard-delete) anything outside `documents`: owe the full purge first.
         const replace = async () => {
           const result = await store.syncProjectedCollection(collection, documents, { cleanup: true, embed: false, signal });
+          withdrawn += result.retracted;
           return { changed: result.upserted + result.retracted, generation: result.generation };
         };
         const db = analysis.internal?.db;
@@ -1428,7 +1442,9 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
             db.exec("ROLLBACK");
             return;
           }
+          const before = projectionFootprint(db);
           const result = await replace();
+          replaceFootprint = { before, after: projectionFootprint(db) };
           db.exec("COMMIT");
           return result;
         } catch (error) {
