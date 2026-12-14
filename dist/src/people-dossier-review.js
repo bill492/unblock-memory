@@ -48,7 +48,7 @@ export async function reviewPersonDossier(params) {
     const signal = params.signal ? AbortSignal.any([params.signal, deadline]) : deadline;
     try {
         signal.throwIfAborted();
-        const apiKey = await abortable(resolveDecisionCredential(config.decisionModel), signal);
+        const apiKey = await abortable(params.credential ? params.credential() : resolveDecisionCredential(config.decisionModel), signal);
         if (!apiKey)
             return unavailable("Decision model API key not configured; verify manually before saving");
         const { manager } = await abortable(runtime.getMemorySearchManager(active), signal);

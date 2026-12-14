@@ -257,7 +257,7 @@ export async function runExtraction(params) {
         return { status: "disabled" };
     params.signal.throwIfAborted();
     const missingCredential = "Decision model API key not configured";
-    const credential = (signal) => abortable(resolveDecisionCredential(params.config.decisionModel), signal);
+    const credential = (signal) => abortable(resolveDecisionCredential(params.config.decisionModel, params.hostCredential), signal);
     // Without a previous store there is nothing to withdraw. Don't initialize one just to report missing credentials.
     const existing = existsSync(params.storePath);
     const initialKey = existing ? undefined : await credential(params.signal);

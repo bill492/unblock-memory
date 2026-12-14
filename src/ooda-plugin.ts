@@ -312,7 +312,7 @@ function instance(host: OodaHostContext, settings: Settings, diagnostics: Whispe
     },
   };
   registerPeopleTools(registrar, stores, config, runtime, ctx => oodaSlackDirectory(host,
-    ctx.messageChannel === "slack" ? ctx.agentAccountId : undefined), agentName, "ooda");
+    ctx.messageChannel === "slack" ? ctx.agentAccountId : undefined), agentName, "ooda", decisionCredential);
   registerPeoplePrimerTool(registrar, runtime, stores, config, undefined, agentName, decisionCredential);
   registerEventsTools(registrar, config.eventsTools, ctx => ({
     agentId: env.agentId, transcriptSource: env.transcriptSource, allowedChatTypes: config.eventsTools.chatTypes,
@@ -359,9 +359,10 @@ function instance(host: OodaHostContext, settings: Settings, diagnostics: Whispe
     signals: host.signals, agentId: env.agentId, dbPath: env.dbPath, logger: host.logger,
     verify: config.decisionModel.enabled ? { decisionModel: config.decisionModel, minConfidence: expectations.captainsLogResolveMinConfidence,
       timeoutMs: expectations.captainsLogResolveTimeoutMs, batchSize: expectations.decisionBatchSize,
-      allowedChatTypes: expectations.captainsLogResolveChatTypes } : undefined,
+      allowedChatTypes: expectations.captainsLogResolveChatTypes, hostCredential } : undefined,
   }) : undefined;
-  const steward = createStewardRuntime({ ...hooks, registrationMode: "full" }, { config: config.steward, pluginConfig: config, timezone: env.timezone,
+  const steward = createStewardRuntime({ ...hooks, registrationMode: "full" }, { config: config.steward, pluginConfig: config, hostCredential,
+    timezone: env.timezone,
     drainOnStop: true, onExpectationsResolved: signalsBridge?.emitResolved,
     transcriptSource: env.transcriptSource, transcriptDbForAgent: () => env.transcriptSource.dbPath,
     workspaceDirForAgent: () => env.workspaceDir, listAgents: () => [env.agentId], dbPathForAgent,
@@ -374,7 +375,7 @@ function instance(host: OodaHostContext, settings: Settings, diagnostics: Whispe
     }),
   });
   const operator = createOodaOperator({ settings, runtime, agentName, steward, people: peopleInventory,
-    diagnostics: diagnose, signal, track, warn, flushRecall: () => ledger?.writer.flush() });
+    diagnostics: diagnose, signal, track, warn, flushRecall: () => ledger?.writer.flush(), hostCredential });
 
   function track<T>(work: Promise<T>) {
     requests.add(work);

@@ -35,7 +35,7 @@ const hours = (args, key, fallback) => {
         throw new Error(`${key} must be a non-negative number`);
     return value;
 };
-export function createOodaOperator({ settings, runtime, agentName, steward, people, diagnostics, signal, track, warn, flushRecall }) {
+export function createOodaOperator({ settings, runtime, agentName, steward, people, diagnostics, signal, track, warn, flushRecall, hostCredential }) {
     const { env, config } = settings;
     const { agentId, dbPath, indexPath, workspaceDir, transcriptSource } = env;
     const agent = { cfg: {}, agentId };
@@ -70,7 +70,7 @@ export function createOodaOperator({ settings, runtime, agentName, steward, peop
         const effective = scheduled ? config : { ...config, extraction: { ...config.extraction, enabled: true } };
         let result;
         try {
-            result = await runExtraction({ agentId, storePath: dbPath, transcriptSource, config: effective, agentName: agentName(), signal: abortSignal, scheduled,
+            result = await runExtraction({ agentId, storePath: dbPath, transcriptSource, config: effective, agentName: agentName(), signal: abortSignal, scheduled, hostCredential,
                 since: args.since === undefined ? undefined : sinceParam(args, "since", 0),
                 sessionId: textParam(args, "sessionId") ?? textParam(args, "session") });
         }
@@ -92,11 +92,12 @@ export function createOodaOperator({ settings, runtime, agentName, steward, peop
         ...paths, config: scheduled ? config : { ...config, responseAudit: { ...config.responseAudit, enabled: true } },
         indexPath, peoplePath: config.people.enabled ? dbPath : undefined, workers: runtime.responseTranscriptWorkers,
         sources: resolveSources(workspaceDir, config.corpora.filter(corpus => corpus.kind === "files").filter(corpus => config.responseAudit.memoryCorpora.includes(corpus.name))),
-        dryRun: args.dryRun === true, signal: abortSignal,
+        dryRun: args.dryRun === true, signal: abortSignal, hostCredential,
     });
     const runEmotions = (args, abortSignal, manual = true) => runInsideOut({
         ...paths, config: manual ? { ...config, insideOut: { ...config.insideOut, enabled: true } } : config,
         manual, retry: args.retry === true, sessionId: textParam(args, "sessionId") ?? textParam(args, "session"), signal: abortSignal,
+        hostCredential,
     });
     const actions = {
         async "sync.run"(args, abortSignal) {

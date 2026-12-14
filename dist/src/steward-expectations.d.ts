@@ -2,6 +2,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { Type, type Static } from "typebox";
 import { type ChoiceAnswer, type ChoiceQuestion } from "@unblocklabs/decisions";
 import type { ChatType, UnblockMemoryConfig } from "./config.js";
+import { type HostDecisionCredential } from "./decision-client.js";
 import { type DeterministicSyncResult, type Expectation, type ExpectationChatType, type ExpectationKind, type ResolvedExpectationStatus } from "./expectations-store.js";
 import { type StewardRunner, type StewardUsage } from "./steward-runner.js";
 import { type PartialMessage, type StewardExcerptInput, type TranscriptRole } from "./steward-transcript.js";
@@ -263,6 +264,8 @@ export type ResolveFromCaptainsLogOptions = {
     signal?: AbortSignal;
     nowMs?: number;
     decide?: CaptainsLogDecide;
+    /** OODA host provider key lookup for the default `decide` (after explicit config and the ambient Codex key). */
+    hostCredential?: HostDecisionCredential;
     /** Fence paid dispatch and publication when processing a claimed outbox. */
     withFence?: (write: () => void) => void;
     onResolved?: OnExpectationsResolved;
@@ -272,7 +275,8 @@ export type ResolveFromCaptainsLogResult = {
     resolved: number;
     skipped?: "disabled" | "no_credential";
 };
-export declare function defaultExpectationDecide<S>(model: ResolveFromCaptainsLogOptions["decisionModel"]): Promise<ExpectationDecide<S> | undefined>;
+/** `hostCredential` (OODA) is consulted only after explicit config and the ambient Codex key; never for a set `apiKeyFile`. */
+export declare function defaultExpectationDecide<S>(model: ResolveFromCaptainsLogOptions["decisionModel"], hostCredential?: HostDecisionCredential): Promise<ExpectationDecide<S> | undefined>;
 export type ExpectationVerdictOptions<S> = {
     db: DatabaseSync;
     agentId: string;

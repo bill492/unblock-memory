@@ -19,6 +19,7 @@ import type { PeopleStorePool as PeopleStores } from "./people-store-pool.js";
 import { getContext, type AgentDisplayName } from "./tool-context.js";
 import type { QmdMemoryRuntime } from "./qmd-runtime.js";
 import { reviewPersonDossier } from "./people-dossier-review.js";
+import type { DecisionCredentialSource } from "./decision-client.js";
 import {
   syncSlackDirectory,
   type SlackDirectoryReader,
@@ -300,6 +301,7 @@ async function handleReplaceDossier(params: {
   input: ReplaceDossierInput;
   signal?: AbortSignal;
   agentDisplayName?: AgentDisplayName;
+  credential?: DecisionCredentialSource;
 }) {
   const { store, config, runtime, active, input, signal } = params;
   const person = store.getPerson(input.personId);
@@ -326,6 +328,7 @@ async function handleReplaceDossier(params: {
         dossier: proposed,
         agentName: params.agentDisplayName?.(active.cfg, active.agentId) || input.agentName,
         signal,
+        ...(params.credential ? { credential: params.credential } : {}),
       });
   if (review.needsReview || signal?.aborted) {
     return jsonResult({
@@ -417,7 +420,7 @@ function createInspectTool(
 }
 
 function createUpdateTool(stores: PeopleStores, config: UnblockMemoryConfig, runtime: QmdMemoryRuntime, ctx: OpenClawPluginToolContext,
-  agentDisplayName: AgentDisplayName | undefined, host: "openclaw" | "ooda") {
+  agentDisplayName: AgentDisplayName | undefined, host: "openclaw" | "ooda", credential?: DecisionCredentialSource) {
   const active = getContext(ctx);
   if (!active) return null;
   return {
@@ -440,7 +443,7 @@ function createUpdateTool(stores: PeopleStores, config: UnblockMemoryConfig, run
           return jsonResult(person ? { status: "ok", person } : { status: "not_found" });
         }
         case "replace_dossier":
-          return handleReplaceDossier({ store, config, runtime, active, input, signal, agentDisplayName });
+          return handleReplaceDossier({ store, config, runtime, active, input, signal, agentDisplayName, credential });
         case "delete_dossier":
           try {
             return jsonResult(
@@ -519,6 +522,7 @@ function createSyncTool(
   };
 }
 
+/** `credential` is a host-bound decision credential (OODA) for automatic dossier review; OpenClaw resolves its own. */
 export function registerPeopleTools(
   api: Pick<OpenClawPluginApi, "registerTool">,
   stores: PeopleStores,
@@ -527,11 +531,12 @@ export function registerPeopleTools(
   directoryReader?: SlackDirectoryReader | ((ctx: OpenClawPluginToolContext) => SlackDirectoryReader | undefined),
   agentDisplayName?: AgentDisplayName,
   host: "openclaw" | "ooda" = "openclaw",
+  credential?: DecisionCredentialSource,
 ): void {
   api.registerTool((ctx) => createInspectTool(stores, config.people, ctx, host), {
     names: ["memory_people_inspect"],
   });
-  api.registerTool((ctx) => createUpdateTool(stores, config, runtime, ctx, agentDisplayName, host), {
+  api.registerTool((ctx) => createUpdateTool(stores, config, runtime, ctx, agentDisplayName, host, credential), {
     names: ["memory_people_update"],
   });
   api.registerTool(

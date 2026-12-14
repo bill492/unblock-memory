@@ -61,7 +61,7 @@ export async function auditResponses(options) {
         signal.throwIfAborted();
         if (!options.dryRun) {
             try {
-                key = await abortable(resolveDecisionCredential(config.decisionModel), signal);
+                key = await abortable(resolveDecisionCredential(config.decisionModel, options.hostCredential), signal);
             }
             catch {
                 return { status: "unavailable", reason: "Credentials unavailable or audit cancelled" };

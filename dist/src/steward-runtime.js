@@ -183,7 +183,7 @@ async function drainCaptainsLogFollowUp(options, params) {
                             workspaceSweepChatTypes: expectations.workspaceSweepChatTypes,
                             minConfidence: expectations.captainsLogResolveMinConfidence, timeoutMs: expectations.captainsLogResolveTimeoutMs,
                             batchSize: expectations.decisionBatchSize, signal, decide: options.captainsLogDecide, withFence,
-                            onResolved: options.onExpectationsResolved,
+                            onResolved: options.onExpectationsResolved, hostCredential: options.hostCredential,
                         }) : undefined;
                     signal?.throwIfAborted();
                     if (result)
@@ -252,7 +252,7 @@ function crystalsAnalysis(manager, analysisExecutable) {
 }
 const crystalWorthiness = { worthy: noul({ question: CRYSTAL_WORTHINESS_QUESTION }) };
 /** One Crystals pass, shared by the background tick and `memory-steward crystals --run`. */
-function crystalsPassOptions(config, base, runner, manager, analysisExecutable, pluginConfig) {
+function crystalsPassOptions(config, base, runner, manager, analysisExecutable, pluginConfig, hostCredential) {
     const decision = pluginConfig?.decisionModel;
     let credential;
     const { enabled: _enabled, ltmPromoteMinHelped: _unsupported, ...tuning } = config;
@@ -267,7 +267,7 @@ function crystalsPassOptions(config, base, runner, manager, analysisExecutable, 
         syntheticInput: pluginConfig?.syntheticInput,
         ...(decision?.enabled && config.minClusterWorthiness > 0 ? {
             async clusterGate(previews, signal) {
-                const apiKey = await (credential ??= resolveDecisionCredential(decision).catch(() => undefined));
+                const apiKey = await (credential ??= resolveDecisionCredential(decision, hostCredential).catch(() => undefined));
                 if (!apiKey || signal.aborted)
                     return undefined;
                 const result = await decideWithModel({ apiKey, endpoint: decision.endpoint, model: decision.model,
@@ -354,11 +354,11 @@ function skillsNotDue(store, agentId) {
  * The production `scoreSkillCatalog` replay credential: the plugin's own `decisionModel` (endpoint, model, key). Undefined
  * (decisionModel disabled, or no key) makes the pass record `replay_unavailable` and skip description updates only.
  */
-async function skillReplayDecision(pluginConfig) {
+async function skillReplayDecision(pluginConfig, hostCredential) {
     const decision = pluginConfig?.decisionModel;
     if (!decision?.enabled)
         return undefined;
-    const apiKey = await resolveDecisionCredential(decision).catch(() => undefined);
+    const apiKey = await resolveDecisionCredential(decision, hostCredential).catch(() => undefined);
     return apiKey ? { apiKey, endpoint: decision.endpoint, model: decision.model } : undefined;
 }
 /** One Skills pass, shared by the background tick and `memory-steward skills --run`. */
@@ -486,7 +486,7 @@ export function createStewardRuntime(api, options) {
                 const { manager, error } = await memory.getMemorySearchManager({ cfg: api.config, agentId });
                 if (!manager)
                     throw new Error(error ?? "memory manager unavailable");
-                return save(lastCrystalsResults, await runCrystalsPass(crystalsPassOptions(crystals, common, runner, manager, memory.analysisExecutable === true, options.pluginConfig)));
+                return save(lastCrystalsResults, await runCrystalsPass(crystalsPassOptions(crystals, common, runner, manager, memory.analysisExecutable === true, options.pluginConfig, options.hostCredential)));
             }
             case OVERNIGHT_KIND: {
                 if (!runner)
@@ -513,7 +513,7 @@ export function createStewardRuntime(api, options) {
                 if (!manual && !workDue(store, SKILLS_WORK_KIND, agentId))
                     return save(lastSkillsResults, skillsNotDue(store, agentId));
                 const catalog = await memory.skillCatalog({ cfg: api.config, agentId });
-                const decision = await skillReplayDecision(options.pluginConfig);
+                const decision = await skillReplayDecision(options.pluginConfig, options.hostCredential);
                 const sources = skillSources(options.pluginConfig, workspaceDirForAgent(api.config, agentId));
                 return save(lastSkillsResults, await runStewardSkillsPass(skillsPassOptions(skills, common, runner, catalog, decision, sources)));
             }
@@ -1063,7 +1063,7 @@ export function registerStewardCli(api, options, dbPathForAgent, openWorkStore, 
                     await withStoreAsync(dbPath, async (store) => {
                         const result = await runCrystalsPass(crystalsPassOptions(options.config.crystals, {
                             agentId: opts.agent, workStore: store, owner: `steward-cli:${process.pid}:${randomUUID()}`, ignoreDueAt: true,
-                        }, runner, manager, memory?.analysisExecutable === true, options.pluginConfig));
+                        }, runner, manager, memory?.analysisExecutable === true, options.pluginConfig, options.hostCredential));
                         console.log(JSON.stringify(result, null, 2));
                         if (result.status === "failed")
                             process.exitCode = 1;
@@ -1168,7 +1168,7 @@ export function registerStewardCli(api, options, dbPathForAgent, openWorkStore, 
                 await withStoreAsync(dbPath, async (store) => {
                     const result = await runStewardSkillsPass(skillsPassOptions(options.config.skills, {
                         agentId: opts.agent, workStore: store, owner: `steward-cli:${process.pid}:${randomUUID()}`, ignoreDueAt: true,
-                    }, runner, catalog, await skillReplayDecision(options.pluginConfig), sources));
+                    }, runner, catalog, await skillReplayDecision(options.pluginConfig, options.hostCredential), sources));
                     console.log(JSON.stringify(result, null, 2));
                     if (result.status === "failed")
                         process.exitCode = 1;

@@ -1,5 +1,6 @@
 import type { MatchableSignal, OodaHostContext, OodaSignals, SignalAudience, SignalInput, SignalMatch, SignalRecord } from "@unblocklabs/ooda-sdk";
 import { ExpectationsStore, listExpectations, SIGNAL_DECISION_SOURCE, type Expectation, type ExpectationChatType, type ResolvedExpectationStatus } from "./expectations-store.js";
+import type { HostDecisionCredential } from "./decision-client.js";
 import { isRecord } from "./guards.js";
 import { defaultExpectationDecide, resolveExpectationVerdicts, type ExpectationDecide, type ResolvedExpectation,
   type ResolveFromCaptainsLogOptions } from "./steward-expectations.js";
@@ -107,6 +108,8 @@ export type ExpectationSignalsOptions = {
     decisionModel: ResolveFromCaptainsLogOptions["decisionModel"]; minConfidence: number; timeoutMs: number; batchSize: number;
     allowedChatTypes?: readonly ExpectationChatType[];
     decide?: ExpectationDecide<SignalDecisionState>;
+    /** The host's provider key, consulted only after explicit `decisionModel` config and the ambient Codex key. */
+    hostCredential?: HostDecisionCredential;
   };
   now?: () => number;
 };
@@ -140,7 +143,7 @@ export function createExpectationSignals(options: ExpectationSignalsOptions) {
       (!allowed || allowed.has(item.chatType)) &&
       mayInform(signal.audience, item) && triggerMatches(item).some(clause => isMatch(clause, signal)));
     if (!candidates.length || !verify) return;
-    const decide = verify.decide ?? await defaultExpectationDecide<SignalDecisionState>(verify.decisionModel);
+    const decide = verify.decide ?? await defaultExpectationDecide<SignalDecisionState>(verify.decisionModel, verify.hostCredential);
     if (!decide) return;
     const { kind, source, actor, summary, payload, ts } = signal;
     const newSignals = [{ kind, source, actor, summary, payload, at: new Date(ts).toISOString() }];

@@ -1,6 +1,7 @@
 import type { OpenClawConfig, OpenClawPluginApi } from "openclaw/plugin-sdk/plugin-entry";
 import type { MemoryAnalysisSummary, MemoryClusterDetail, MemoryClusterList, MemoryClusterSort } from "./analysis.js";
 import type { UnblockMemoryConfig } from "./config.js";
+import { type HostDecisionCredential } from "./decision-client.js";
 import { type DeepThoughtDeps } from "./deep-thought.js";
 import { type FleetCommonsSyncResult } from "./fleet-commons.js";
 import type { SkillCatalogEntry } from "./manager.js";
@@ -63,6 +64,11 @@ export type StewardRuntimeOptions = {
     config: StewardConfig;
     /** Full plugin config (needed by publish-mode People Learning inventory and Captain's Log). */
     pluginConfig?: UnblockMemoryConfig;
+    /**
+     * OODA's host provider key lookup, consulted only after explicit `decisionModel` config and the ambient Codex key
+     * (Crystals worthiness gate, Skills replay, post-Captain's-Log expectation checks). OpenClaw leaves it unset.
+     */
+    hostCredential?: HostDecisionCredential;
     /**
      * Lazily built on the first background tick; undefined skips model-backed work (the Outcome Ledger and the
      * deterministic Expectations ingestion still run).

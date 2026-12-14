@@ -127,7 +127,7 @@ export function createExpectationSignals(options) {
             mayInform(signal.audience, item) && triggerMatches(item).some(clause => isMatch(clause, signal)));
         if (!candidates.length || !verify)
             return;
-        const decide = verify.decide ?? await defaultExpectationDecide(verify.decisionModel);
+        const decide = verify.decide ?? await defaultExpectationDecide(verify.decisionModel, verify.hostCredential);
         if (!decide)
             return;
         const { kind, source, actor, summary, payload, ts } = signal;

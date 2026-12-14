@@ -225,6 +225,7 @@ async function handleReplaceDossier(params) {
             dossier: proposed,
             agentName: params.agentDisplayName?.(active.cfg, active.agentId) || input.agentName,
             signal,
+            ...(params.credential ? { credential: params.credential } : {}),
         });
     if (review.needsReview || signal?.aborted) {
         return jsonResult({
@@ -305,7 +306,7 @@ function createInspectTool(stores, config, ctx, host) {
         },
     };
 }
-function createUpdateTool(stores, config, runtime, ctx, agentDisplayName, host) {
+function createUpdateTool(stores, config, runtime, ctx, agentDisplayName, host, credential) {
     const active = getContext(ctx);
     if (!active)
         return null;
@@ -329,7 +330,7 @@ function createUpdateTool(stores, config, runtime, ctx, agentDisplayName, host) 
                     return jsonResult(person ? { status: "ok", person } : { status: "not_found" });
                 }
                 case "replace_dossier":
-                    return handleReplaceDossier({ store, config, runtime, active, input, signal, agentDisplayName });
+                    return handleReplaceDossier({ store, config, runtime, active, input, signal, agentDisplayName, credential });
                 case "delete_dossier":
                     try {
                         return jsonResult(store.deleteDossier(input.personId, input.reason, input.expectedRevision)
@@ -399,11 +400,12 @@ function createSyncTool(stores, reader, maxEntriesPerRun, ctx) {
         },
     };
 }
-export function registerPeopleTools(api, stores, config, runtime, directoryReader, agentDisplayName, host = "openclaw") {
+/** `credential` is a host-bound decision credential (OODA) for automatic dossier review; OpenClaw resolves its own. */
+export function registerPeopleTools(api, stores, config, runtime, directoryReader, agentDisplayName, host = "openclaw", credential) {
     api.registerTool((ctx) => createInspectTool(stores, config.people, ctx, host), {
         names: ["memory_people_inspect"],
     });
-    api.registerTool((ctx) => createUpdateTool(stores, config, runtime, ctx, agentDisplayName, host), {
+    api.registerTool((ctx) => createUpdateTool(stores, config, runtime, ctx, agentDisplayName, host, credential), {
         names: ["memory_people_update"],
     });
     api.registerTool((ctx) => createSyncTool(stores, () => typeof directoryReader === "function" ? directoryReader(ctx) : directoryReader, config.people.slackDirectory?.maxEntriesPerRun ?? DEFAULTS.people.slackMaxEntriesPerRun, ctx), {

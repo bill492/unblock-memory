@@ -3,6 +3,7 @@ import { type ExtractionProposalLimits } from "./extraction-config.js";
 import { extractWithDecisionModel, validateExtractedMemories } from "./extraction-model.js";
 import { type ExtractionSession } from "./extraction-store.js";
 import { readExtractionPage, type ReadVisibleDelta } from "./extraction-source.js";
+import { type HostDecisionCredential } from "./decision-client.js";
 import type { TranscriptSourceDescriptor } from "./transcript-source.js";
 /**
  * Extends the legacy fingerprint only with settings that differ from their legacy values, so an unchanged node keeps
@@ -23,6 +24,8 @@ export declare function runExtraction(params: {
     readDelta?: ReadVisibleDelta;
     extract?: typeof extractWithDecisionModel;
     validate?: typeof validateExtractedMemories;
+    /** OODA host provider key, consulted only after explicit `decisionModel` config and the ambient Codex key. */
+    hostCredential?: HostDecisionCredential;
 } & ({
     sessions: () => ExtractionSession[];
     databasePath?: never;

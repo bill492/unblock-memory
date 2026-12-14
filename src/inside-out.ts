@@ -11,6 +11,7 @@ import {
   matchesDecisionModel,
   requestDecision,
   resolveDecisionCredential,
+  type HostDecisionCredential,
 } from "./decision-client.js";
 import { eventTimestamp, matchesInsideOutFileSignature, openInsideOutTranscriptReader, resolveUserTurn, ungraded, type InsideOutSource, type InsideOutSourcePaths,
   type InsideOutSourceRef, type InsideOutTranscriptUnavailable, type UserTurnClassifier } from "./inside-out-sources.js";
@@ -551,7 +552,9 @@ type InsideOutRunOptions = InsideOutSourcePaths & { storePath: string;
   owner?: string;
   leaseMs?: number; heartbeatMs?: number;
   /** Live-transcript read limits (`0`/omitted = unlimited). */
-  limits?: Omit<TranscriptReadLimits, "maxSeq"> };
+  limits?: Omit<TranscriptReadLimits, "maxSeq">;
+  /** OODA host provider key, consulted only after explicit `decisionModel` config and the ambient Codex key. */
+  hostCredential?: HostDecisionCredential };
 
 /**
  * Scheduled passes run only when the agent's `inside_out_grade` row is due, so repeated `gateway_start`
@@ -561,7 +564,7 @@ type InsideOutRunOptions = InsideOutSourcePaths & { storePath: string;
 export async function runInsideOut(options: InsideOutRunOptions) {
   const { config, storePath } = options;
   if (!config.insideOut.enabled) return { status: "disabled" };
-  const apiKey = await resolveDecisionCredential(config.decisionModel);
+  const apiKey = await resolveDecisionCredential(config.decisionModel, options.hostCredential);
   if (!apiKey) throw new Error("Inside Out requires a configured decision model API key");
   options.signal?.throwIfAborted();
   const owner = options.owner ?? `inside-out:${process.pid}:${randomUUID()}`;

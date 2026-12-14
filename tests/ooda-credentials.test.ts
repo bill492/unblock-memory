@@ -1,12 +1,16 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { setImmediate as nextTurn } from "node:timers/promises";
-import type { OodaHostContext } from "@unblocklabs/ooda-sdk";
+import type { OodaHostContext, OodaSignals, SignalRecord } from "@unblocklabs/ooda-sdk";
 import { eventually, oodaMemory } from "./fixtures/ooda-memory.js";
 import { DEFAULTS } from "../src/defaults.js";
+import { ExpectationsStore } from "../src/expectations-store.js";
+import { record } from "../src/guards.js";
+import { MEMORY_DATABASE } from "../src/memory-database.js";
+import { SIGNALS_CONSUMER } from "../src/ooda-signals-bridge.js";
 
 const ENDPOINT = DEFAULTS.decisionModel.endpoint;
 const WARNING = /memory_whisperer is enabled but no decision-model credential resolves/u;
@@ -22,24 +26,32 @@ function codexEnv(t: TestContext, value: string | undefined) {
   });
 }
 
-/** Records every decision request's bearer token; answers every question with a low, well-formed score. */
+/**
+ * Records every decision request's bearer token; answers every noul question with a low score and every choice
+ * question with a certain `still_open` (or its first option), so no consumer ever acts on the fake verdict.
+ */
 function decisionTokens(t: TestContext) {
   const tokens: string[] = [];
   t.mock.method(globalThis, "fetch", async (...[url, init]: Parameters<typeof fetch>) => {
     tokens.push(new Headers(init?.headers).get("authorization") ?? "");
-    const body = JSON.parse(String(init?.body)) as { questions?: Record<string, { type: string }> };
+    const body = JSON.parse(String(init?.body)) as { questions?: Record<string, { type: string; criteria?: Record<string, unknown> }> };
     const model = "liquid/d1.2-ultra-20261116";
     if (String(url).endsWith("/v1/extractions")) return Response.json({ model, answers: { topics: { type: "list", value: [] } } });
-    return Response.json({ model, answers: Object.fromEntries(Object.keys(body.questions ?? {}).map(key => [
-      key, { type: "noul", noul: 0.05 },
-    ])) });
+    return Response.json({ model, answers: Object.fromEntries(Object.entries(body.questions ?? {}).map(([key, question]) => {
+      if (question.type !== "choice") return [key, { type: "noul", noul: 0.05 }];
+      const labels = Object.keys(question.criteria ?? {});
+      const choice = labels.includes("still_open") ? "still_open" : labels[0]!;
+      return [key, { type: "choice", choice, confidence: 1,
+        probabilities: Object.fromEntries(labels.map(label => [label, label === choice ? 1 : 0])) }];
+    })) });
   });
   return tokens;
 }
 
 /** An OODA host with (or, when `lookup` is omitted, without) the optional `resolveProviderCredential` capability. */
 async function host(t: TestContext, decisionModel: Record<string, unknown>,
-  lookup?: (options: { provider?: string; baseUrl?: string }) => string | undefined) {
+  lookup?: (options: { provider?: string; baseUrl?: string }) => string | undefined,
+  extra: { config?: Record<string, unknown>; overrides?: Partial<OodaHostContext> } = {}) {
   const warnings: string[] = [], lookups: unknown[] = [];
   const overrides = {
     logger: { debug() {}, info() {}, error() { assert.fail("Unexpected error log"); },
@@ -48,10 +60,12 @@ async function host(t: TestContext, decisionModel: Record<string, unknown>,
       lookups.push(options);
       return lookup(options);
     } } : {}),
+    ...extra.overrides,
   } as Partial<OodaHostContext>;
   const h = await oodaMemory(t, {
     decisionModel: { enabled: true, ...decisionModel },
     memoryWhisperer: { enabled: true, corpora: ["memory"], mode: "v2", cooldownTurns: 0 },
+    ...extra.config,
   }, "slack", overrides);
   writeFileSync(join(h.workspace, "MEMORY.md"), "# Source\n\nThe cobalt lantern needs a velvet fuse.\n");
   return { h, warnings, lookups };
@@ -183,4 +197,112 @@ test("an enabled OODA memory_whisperer warns once at startup when no credential 
   await nextTurn();
   onlyBearer(tokens, "ambient-codex-key");
   assert.deepEqual(ambient.warnings.filter(message => WARNING.test(message)), []);
+});
+
+/** A one-signal OODA Signal Bus whose ambient Slack message matches the seeded workspace "invoice" expectation. */
+function invoiceBus() {
+  const now = Date.now(), cursors = new Map<string, number>();
+  const log: SignalRecord[] = [{ seq: 1, signalId: "sig-1", source: "ooda-slack", kind: "message.ambient", key: null, dedupeKey: null,
+    actor: "U_RICO", ts: now, createdAt: now, pointer: null, summary: "Rico: the Acme invoice was sent", runId: null, sessionId: null,
+    expiresAt: null, disposition: "pending", dispositionMeta: null, gate: "auto", selfCaused: false, payload: {},
+    audience: { scope: "channel", medium: "slack", accountId: "work", channelId: "C0OPS" } }];
+  const signals: OodaSignals = {
+    async emit() { return assert.fail("a still_open verdict never emits"); },
+    async since(cursor) {
+      const after = typeof cursor === "number" ? cursor : cursors.get(cursor) ?? 0;
+      const page = log.filter(entry => entry.seq > after);
+      return { signals: page, nextSeq: page.at(-1)?.seq ?? after };
+    },
+    async ack(consumer, seq) { cursors.set(consumer, Math.max(cursors.get(consumer) ?? 0, seq)); },
+    onCommitted() { return () => {}; },
+    async state() { return null; },
+    async listState() { return []; },
+  };
+  return { signals, drained: () => cursors.get(SIGNALS_CONSUMER) === log.length };
+}
+
+/** An OODA host with People review, a skills corpus, a Signal Bus, a workspace expectation, and Mira observed as a person. */
+async function operatorHost(t: TestContext, decisionModel: Record<string, unknown>,
+  lookup?: (options: { provider?: string; baseUrl?: string }) => string | undefined) {
+  const bus = invoiceBus();
+  const hosted = await host(t, decisionModel, lookup, {
+    config: { peoplePrimer: { enabled: true, corpora: ["memory"] },
+      corpora: [{ name: "memory", kind: "files", paths: ["MEMORY.md"] }, { name: "skills", kind: "skills", paths: ["skills"] }] },
+    overrides: { signals: bus.signals },
+  });
+  mkdirSync(join(hosted.h.workspace, "skills", "deploy"), { recursive: true });
+  writeFileSync(join(hosted.h.workspace, "skills", "deploy", "SKILL.md"), "---\nname: deploy\ndescription: Deploy things.\n---\n\n# Deploy\n");
+  const expectations = new ExpectationsStore(join(hosted.h.state, MEMORY_DATABASE));
+  try {
+    expectations.upsertExpectation({ agentId: "bill", dedupKey: "acme-invoice", kind: "commitment", sourceKind: "manual",
+      sourceRef: "operator", audienceKey: "workspace", chatType: "workspace", summary: "Rico sends the Acme invoice",
+      expectedState: "Invoice sent", triggerSpec: { keywords: ["invoice"] }, nowMs: Date.now() - 60_000 });
+  } finally { expectations.close(); }
+  await hosted.h.service.start();
+  await eventually(() => bus.drained(), drained => drained);
+  hosted.h.commit("slack:direct:mira", hosted.h.main.context.principal, "Confirmed human follow-up.");
+  const person = await eventually(() => hosted.h.call("memory_people_inspect", {
+    view: "person", identity: { provider: "slack", accountScope: "work", externalId: "U_MIRA" } }), found => found.status === "ok");
+  const personId = record(person.person)?.id;
+  assert.equal(typeof personId, "string");
+  const blurb = "Mira leads Velvet Operations.";
+  /** The automatic (non-manual) dossier review, which resolves its credential before touching any evidence. */
+  const reviewDossier = async () => record((await hosted.h.call("memory_people_update", {
+    action: "replace_dossier", personId, reason: "Checked the source",
+    dossier: { schemaVersion: 1, blurb, sections: [{ category: "role", claims: [{ statement: blurb, epistemicType: "reported",
+      evidence: [{ source: "memory", locator: "qmd://memory/MEMORY.md#L3" }] }] }] },
+  })).review);
+  /** One Steward Skills pass: its description replay needs the decision credential (else `replay_unavailable`). */
+  const skillsErrors = async () => record(await hosted.h.rpc("steward.run", { kind: "steward_skills" }))?.errors;
+  return { ...hosted, reviewDossier, skillsErrors };
+}
+
+const REPLAY_UNAVAILABLE = ["description_update:*:replay_unavailable"];
+
+const NO_KEY = /API key not configured|requires a configured decision model API key/u;
+
+test("OODA Signal Bus verify, extraction, response audit, Inside Out, dossier review and Steward Skills resolve via the host credential", async t => {
+  codexEnv(t, undefined);
+  const tokens = decisionTokens(t);
+  const hosted = await operatorHost(t, {}, ({ baseUrl }) => baseUrl === ENDPOINT ? "host-provider-key" : undefined);
+  // The Signal Bus verify step (consumer drained during startup) judged the matched expectation with the host key.
+  onlyBearer(tokens, "host-provider-key");
+  const consulted = async <T>(run: () => Promise<T>) => {
+    hosted.lookups.length = 0;
+    const result = await run();
+    assert.ok(hosted.lookups.length > 0, "the host lookup was consulted");
+    assert.ok(hosted.lookups.every(options => JSON.stringify(options) === JSON.stringify({ baseUrl: ENDPOINT })), JSON.stringify(hosted.lookups));
+    return result;
+  };
+  assert.equal(record(await consulted(() => hosted.h.rpc("extract.run")))?.status, "completed");
+  assert.equal(record(await consulted(() => hosted.h.rpc("responses.audit")))?.status, "ok");
+  assert.deepEqual(record(await consulted(() => hosted.h.rpc("emotions.run")))?.errors, []);
+  const review = await consulted(hosted.reviewDossier);
+  assert.doesNotMatch(String(review?.reason), NO_KEY, JSON.stringify(review));
+  assert.deepEqual(await consulted(hosted.skillsErrors), [], "the Steward Skills replay sees the host credential");
+  assert.ok(hosted.warnings.every(message => !message.includes("host-provider-key")), "the host key is never logged");
+  await hosted.h.service.stop();
+
+  // The same consumers on an older host (no capability) and no ambient key report the credential missing.
+  tokens.length = 0;
+  const legacy = await operatorHost(t, {});
+  assert.deepEqual(tokens, [], "the Signal Bus verify step never reached the model without a key");
+  assert.match(String(record(await legacy.h.rpc("extract.run"))?.reason), NO_KEY);
+  assert.match(String(record(await legacy.h.rpc("responses.audit"))?.reason), NO_KEY);
+  await assert.rejects(legacy.h.rpc("emotions.run"), NO_KEY);
+  assert.match(String((await legacy.reviewDossier())?.reason), NO_KEY);
+  assert.deepEqual(await legacy.skillsErrors(), REPLAY_UNAVAILABLE);
+});
+
+test("a missing explicit OODA decisionModel.apiKeyFile keeps every secondary consumer fail-closed despite a host key", async t => {
+  codexEnv(t, "ambient-codex-key");
+  const tokens = decisionTokens(t);
+  const missing = await operatorHost(t, { apiKeyFile: join(keyDir(t), "absent.key") }, () => "host-provider-key");
+  assert.match(String(record(await missing.h.rpc("extract.run"))?.reason), NO_KEY);
+  assert.match(String(record(await missing.h.rpc("responses.audit"))?.reason), NO_KEY);
+  await assert.rejects(missing.h.rpc("emotions.run"), NO_KEY);
+  assert.match(String((await missing.reviewDossier())?.reason), NO_KEY);
+  assert.deepEqual(await missing.skillsErrors(), REPLAY_UNAVAILABLE);
+  assert.deepEqual(tokens, [], "neither the host nor the ambient key reached the decision model");
+  assert.deepEqual(missing.lookups, [], "a set apiKeyFile never consults the host");
 });

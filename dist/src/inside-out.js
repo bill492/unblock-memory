@@ -552,7 +552,7 @@ export async function runInsideOut(options) {
     const { config, storePath } = options;
     if (!config.insideOut.enabled)
         return { status: "disabled" };
-    const apiKey = await resolveDecisionCredential(config.decisionModel);
+    const apiKey = await resolveDecisionCredential(config.decisionModel, options.hostCredential);
     if (!apiKey)
         throw new Error("Inside Out requires a configured decision model API key");
     options.signal?.throwIfAborted();

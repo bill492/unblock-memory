@@ -1,5 +1,6 @@
 import type { UnblockMemoryConfig } from "./config.js";
 import type { ResolvedSource } from "./sources.js";
+import { type HostDecisionCredential } from "./decision-client.js";
 import type { WorkerTracker } from "./worker-threads.js";
 export declare function responseCohort(config: UnblockMemoryConfig["responseAudit"], model?: string, endpoint?: string): string;
 export type ResponseAuditOptions = {
@@ -15,6 +16,8 @@ export type ResponseAuditOptions = {
     peoplePath?: string;
     /** The owning runtime's transcript worker tracker (default: one module-wide tracker for CLI and tests). */
     workers?: WorkerTracker;
+    /** OODA host provider key, consulted only after explicit `decisionModel` config and the ambient Codex key. */
+    hostCredential?: HostDecisionCredential;
 };
 /** All inference is outside memory's mutation queue and outside transcript DB transactions. */
 export declare function auditResponses(options: ResponseAuditOptions): Promise<{

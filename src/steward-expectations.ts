@@ -5,7 +5,7 @@ import { Value } from "typebox/value";
 import { choice, type ChoiceAnswer, type ChoiceQuestion } from "@unblocklabs/decisions";
 import { abortable } from "./abortable.js";
 import type { ChatType, UnblockMemoryConfig } from "./config.js";
-import { decideWithModel, resolveDecisionCredential } from "./decision-client.js";
+import { decideWithModel, resolveDecisionCredential, type HostDecisionCredential } from "./decision-client.js";
 import { DEFAULTS } from "./defaults.js";
 import {
   CAPTAINS_LOG_DECISION_SOURCE, conversationAudienceKey, directAudienceKey, ensureExpectationsSchema, getExpectation, listExpectations,
@@ -1056,6 +1056,8 @@ export type ResolveFromCaptainsLogOptions = {
   signal?: AbortSignal;
   nowMs?: number;
   decide?: CaptainsLogDecide;
+  /** OODA host provider key lookup for the default `decide` (after explicit config and the ambient Codex key). */
+  hostCredential?: HostDecisionCredential;
   /** Fence paid dispatch and publication when processing a claimed outbox. */
   withFence?: (write: () => void) => void;
   onResolved?: OnExpectationsResolved;
@@ -1088,8 +1090,10 @@ function captainsLogTopicKeys(item: Expectation): string[] {
   return [typeof evidence.topicKey === "string" ? evidence.topicKey : "", normalizeBlockerTopic(item.summary)].filter(Boolean);
 }
 
-export async function defaultExpectationDecide<S>(model: ResolveFromCaptainsLogOptions["decisionModel"]): Promise<ExpectationDecide<S> | undefined> {
-  const apiKey = await resolveDecisionCredential(model);
+/** `hostCredential` (OODA) is consulted only after explicit config and the ambient Codex key; never for a set `apiKeyFile`. */
+export async function defaultExpectationDecide<S>(model: ResolveFromCaptainsLogOptions["decisionModel"],
+  hostCredential?: HostDecisionCredential): Promise<ExpectationDecide<S> | undefined> {
+  const apiKey = await resolveDecisionCredential(model, hostCredential);
   if (!apiKey) return undefined;
   return (state, questions, { timeoutMs, signal }) => decideWithModel({ apiKey, endpoint: model.endpoint, model: model.model,
     timeoutMs, ...(signal ? { signal } : {}) }, state, questions, { validateModel: false });
@@ -1207,7 +1211,7 @@ export async function resolveExpectationsFromCaptainsLog(options: ResolveFromCap
   const candidates = maxCandidates > 0 ? eligible.slice(0, maxCandidates) : eligible;
   if (!candidates.length) return none;
 
-  const decide = options.decide ?? await defaultExpectationDecide<CaptainsLogDecisionState>(decisionModel);
+  const decide = options.decide ?? await defaultExpectationDecide<CaptainsLogDecisionState>(decisionModel, options.hostCredential);
   if (!decide) return { ...none, skipped: "no_credential" };
   const newCaptainsLogEntries = newEntries.map(({ topic, summary, blocked, channels }) => ({ topic, summary, blocked, channels: [...channels] }));
   const resolved = await resolveExpectationVerdicts({ db, agentId, candidates, decide, minConfidence, timeoutMs, batchSize, nowMs, signal,

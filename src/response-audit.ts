@@ -4,7 +4,7 @@ import type { UnblockMemoryConfig } from "./config.js";
 import { responseEpisodeLimits, responseLimitOverrides, responseLookbackStart } from "./response-config.js";
 import type { ResolvedSource } from "./sources.js";
 import { abortable } from "./abortable.js";
-import { decisionModelScope, resolveDecisionCredential, DEFAULT_DECISION_MODEL } from "./decision-client.js";
+import { decisionModelScope, resolveDecisionCredential, DEFAULT_DECISION_MODEL, type HostDecisionCredential } from "./decision-client.js";
 import { RESPONSE_EXTRACTOR_VERSION, ResponseTranscriptSource, type ResponseEpisode, type ResponseSession } from "./response-episodes.js";
 import {
   responseRubricVersion,
@@ -53,6 +53,8 @@ export type ResponseAuditOptions = {
   peoplePath?: string;
   /** The owning runtime's transcript worker tracker (default: one module-wide tracker for CLI and tests). */
   workers?: WorkerTracker;
+  /** OODA host provider key, consulted only after explicit `decisionModel` config and the ambient Codex key. */
+  hostCredential?: HostDecisionCredential;
 };
 
 /** All inference is outside memory's mutation queue and outside transcript DB transactions. */
@@ -80,7 +82,7 @@ export async function auditResponses(options: ResponseAuditOptions) {
   try {
     signal.throwIfAborted();
     if (!options.dryRun) {
-      try { key = await abortable(resolveDecisionCredential(config.decisionModel), signal); }
+      try { key = await abortable(resolveDecisionCredential(config.decisionModel, options.hostCredential), signal); }
       catch { return { status: "unavailable" as const, reason: "Credentials unavailable or audit cancelled" }; }
       if (!key) return { status: "unavailable" as const, reason: "Decision model API key not configured" };
       store = new ResponseAuditStore(options.storePath);

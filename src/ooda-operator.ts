@@ -21,6 +21,7 @@ import { WorkStore } from "./work-store.js";
 import { buildNodeBriefSnapshot, buildNodeTelemetrySnapshot, formatPrometheusMetrics, pushNodeSnapshot, renderFleetMorningBrief } from "./fleet-organism.js";
 import { readFleetCommonsEntries, summarizeFleetCommons } from "./fleet-commons.js";
 import { auditResponses } from "./response-audit.js";
+import type { HostDecisionCredential } from "./decision-client.js";
 import { ResponseAuditStore } from "./response-store.js";
 import { resolveSources } from "./sources.js";
 import { linkInsideOutPeople, purgeInsideOutPerson, refreshInsideOutBaselinesAsync, repairInsideOutIdentities,
@@ -42,11 +43,14 @@ const hours = (args: Params, key: string, fallback: number) => {
   return value;
 };
 
-export function createOodaOperator({ settings, runtime, agentName, steward, people, diagnostics, signal, track, warn, flushRecall }: {
+export function createOodaOperator({ settings, runtime, agentName, steward, people, diagnostics, signal, track, warn, flushRecall,
+  hostCredential }: {
   settings: ReturnType<typeof resolveOodaConfig>; runtime: QmdMemoryRuntime; agentName(): string;
   steward: ReturnType<typeof createStewardRuntime>; people: ReturnType<typeof createOodaPeopleInventory>;
   diagnostics(): Promise<unknown>; signal: AbortSignal; track<T>(work: Promise<T>): Promise<T>; warn(error: unknown): void;
   flushRecall(): Promise<void> | undefined;
+  /** The host's provider key for extraction, response audit and Inside Out (after explicit config and ambient key). */
+  hostCredential?: HostDecisionCredential;
 }) {
   const { env, config } = settings;
   const { agentId, dbPath, indexPath, workspaceDir, transcriptSource } = env;
@@ -71,7 +75,7 @@ export function createOodaOperator({ settings, runtime, agentName, steward, peop
     const effective = scheduled ? config : { ...config, extraction: { ...config.extraction, enabled: true } };
     let result;
     try {
-      result = await runExtraction({ agentId, storePath: dbPath, transcriptSource, config: effective, agentName: agentName(), signal: abortSignal, scheduled,
+      result = await runExtraction({ agentId, storePath: dbPath, transcriptSource, config: effective, agentName: agentName(), signal: abortSignal, scheduled, hostCredential,
         since: args.since === undefined ? undefined : sinceParam(args, "since", 0),
         sessionId: textParam(args, "sessionId") ?? textParam(args, "session") });
     } finally {
@@ -86,11 +90,12 @@ export function createOodaOperator({ settings, runtime, agentName, steward, peop
     ...paths, config: scheduled ? config : { ...config, responseAudit: { ...config.responseAudit, enabled: true } },
     indexPath, peoplePath: config.people.enabled ? dbPath : undefined, workers: runtime.responseTranscriptWorkers,
     sources: resolveSources(workspaceDir, config.corpora.filter(corpus => corpus.kind === "files").filter(corpus => config.responseAudit.memoryCorpora.includes(corpus.name))),
-    dryRun: args.dryRun === true, signal: abortSignal,
+    dryRun: args.dryRun === true, signal: abortSignal, hostCredential,
   });
   const runEmotions = (args: Params, abortSignal: AbortSignal, manual = true) => runInsideOut({
     ...paths, config: manual ? { ...config, insideOut: { ...config.insideOut, enabled: true } } : config,
     manual, retry: args.retry === true, sessionId: textParam(args, "sessionId") ?? textParam(args, "session"), signal: abortSignal,
+    hostCredential,
   });
   const actions = {
     async "sync.run"(args, abortSignal) {

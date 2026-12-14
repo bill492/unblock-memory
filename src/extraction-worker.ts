@@ -22,7 +22,7 @@ import { bindExtractionPageReader, readExtractionPage, type ReadVisibleDelta } f
 import { checkpointFence, prepareExtractionChunk, type ExtractionChunkInput } from "./extraction-chunk.js";
 import type { ExtractionTranscriptRequest, ExtractionTranscriptResult } from "./extraction-transcript-worker.js";
 import { openWorkerReader, ReaderWorkerFailure, resolveWorkerSpec, serveWorkerReader } from "./worker-threads.js";
-import { resolveDecisionCredential } from "./decision-client.js";
+import { resolveDecisionCredential, type HostDecisionCredential } from "./decision-client.js";
 import { jsonHash } from "./json-hash.js";
 import type { TranscriptSourceDescriptor } from "./transcript-source.js";
 
@@ -334,7 +334,9 @@ function openExtractionTranscriptBridge(params: {
 export async function runExtraction(params: { config: UnblockMemoryConfig; storePath: string; agentId: string;
   agentName: string; signal: AbortSignal;
   since?: number; sessionId?: string; scheduled?: boolean; version?: string; readPage?: typeof readExtractionPage; readDelta?: ReadVisibleDelta;
-  extract?: typeof extractWithDecisionModel; validate?: typeof validateExtractedMemories } &
+  extract?: typeof extractWithDecisionModel; validate?: typeof validateExtractedMemories;
+  /** OODA host provider key, consulted only after explicit `decisionModel` config and the ambient Codex key. */
+  hostCredential?: HostDecisionCredential } &
   ({ sessions: () => ExtractionSession[]; databasePath?: never; transcriptSource?: never }
     | { databasePath: string; sessions?: never; transcriptSource?: never }
     | { transcriptSource: TranscriptSourceDescriptor; databasePath?: never; sessions?: never })) {
@@ -342,7 +344,7 @@ export async function runExtraction(params: { config: UnblockMemoryConfig; store
   if (!config.enabled) return { status: "disabled" as const };
   params.signal.throwIfAborted();
   const missingCredential = "Decision model API key not configured";
-  const credential = (signal: AbortSignal) => abortable(resolveDecisionCredential(params.config.decisionModel), signal);
+  const credential = (signal: AbortSignal) => abortable(resolveDecisionCredential(params.config.decisionModel, params.hostCredential), signal);
   // Without a previous store there is nothing to withdraw. Don't initialize one just to report missing credentials.
   const existing = existsSync(params.storePath);
   const initialKey = existing ? undefined : await credential(params.signal);

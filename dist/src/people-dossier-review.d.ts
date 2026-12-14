@@ -2,6 +2,7 @@ import type { UnblockMemoryConfig } from "./config.js";
 import type { Person, PersonDossier } from "./people-store.js";
 import type { QmdMemoryRuntime } from "./qmd-runtime.js";
 import type { getContext } from "./tool-context.js";
+import { type DecisionCredentialSource } from "./decision-client.js";
 /** `maxCitations: 0` = unlimited distinct evidence ranges per assertion (shared with `evidence-review.ts`). */
 type CitationLimits = {
     maxCitationLines: number;
@@ -18,6 +19,8 @@ export declare function reviewPersonDossier(params: {
     agentName?: string;
     signal?: AbortSignal;
     limits?: Partial<CitationLimits>;
+    /** A host-bound credential lookup (OODA); defaults to explicit config, then the ambient Codex key. */
+    credential?: DecisionCredentialSource;
 }): Promise<{
     evidence: {
         path: string;

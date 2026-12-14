@@ -948,8 +948,9 @@ function captainsLogTopicKeys(item) {
     const evidence = isRecord(item.evidence) ? item.evidence : {};
     return [typeof evidence.topicKey === "string" ? evidence.topicKey : "", normalizeBlockerTopic(item.summary)].filter(Boolean);
 }
-export async function defaultExpectationDecide(model) {
-    const apiKey = await resolveDecisionCredential(model);
+/** `hostCredential` (OODA) is consulted only after explicit config and the ambient Codex key; never for a set `apiKeyFile`. */
+export async function defaultExpectationDecide(model, hostCredential) {
+    const apiKey = await resolveDecisionCredential(model, hostCredential);
     if (!apiKey)
         return undefined;
     return (state, questions, { timeoutMs, signal }) => decideWithModel({ apiKey, endpoint: model.endpoint, model: model.model,
@@ -1064,7 +1065,7 @@ export async function resolveExpectationsFromCaptainsLog(options) {
     const candidates = maxCandidates > 0 ? eligible.slice(0, maxCandidates) : eligible;
     if (!candidates.length)
         return none;
-    const decide = options.decide ?? await defaultExpectationDecide(decisionModel);
+    const decide = options.decide ?? await defaultExpectationDecide(decisionModel, options.hostCredential);
     if (!decide)
         return { ...none, skipped: "no_credential" };
     const newCaptainsLogEntries = newEntries.map(({ topic, summary, blocked, channels }) => ({ topic, summary, blocked, channels: [...channels] }));

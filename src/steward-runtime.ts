@@ -6,7 +6,7 @@ import { noul } from "@unblocklabs/decisions";
 import type { OpenClawConfig, OpenClawPluginApi } from "openclaw/plugin-sdk/plugin-entry";
 import type { MemoryAnalysisSummary, MemoryClusterDetail, MemoryClusterList, MemoryClusterSort } from "./analysis.js";
 import type { UnblockMemoryConfig } from "./config.js";
-import { decideWithModel, resolveDecisionCredential } from "./decision-client.js";
+import { decideWithModel, resolveDecisionCredential, type HostDecisionCredential } from "./decision-client.js";
 import { runDeepThoughtInvestigation, type DeepThoughtDeps } from "./deep-thought.js";
 import { DEFAULTS } from "./defaults.js";
 import { EXPECTATION_STATUSES, ExpectationsStore, mirrorCaptainsLogAppend } from "./expectations-store.js";
@@ -121,6 +121,11 @@ export type StewardRuntimeOptions = {
   /** Full plugin config (needed by publish-mode People Learning inventory and Captain's Log). */
   pluginConfig?: UnblockMemoryConfig;
   /**
+   * OODA's host provider key lookup, consulted only after explicit `decisionModel` config and the ambient Codex key
+   * (Crystals worthiness gate, Skills replay, post-Captain's-Log expectation checks). OpenClaw leaves it unset.
+   */
+  hostCredential?: HostDecisionCredential;
+  /**
    * Lazily built on the first background tick; undefined skips model-backed work (the Outcome Ledger and the
    * deterministic Expectations ingestion still run).
    */
@@ -213,7 +218,7 @@ async function drainCaptainsLogFollowUp(options: StewardRuntimeOptions, params: 
               workspaceSweepChatTypes: expectations.workspaceSweepChatTypes,
               minConfidence: expectations.captainsLogResolveMinConfidence, timeoutMs: expectations.captainsLogResolveTimeoutMs,
               batchSize: expectations.decisionBatchSize, signal, decide: options.captainsLogDecide, withFence,
-              onResolved: options.onExpectationsResolved,
+              onResolved: options.onExpectationsResolved, hostCredential: options.hostCredential,
             }) : undefined;
           signal?.throwIfAborted();
           if (result) total = total ? { checked: total.checked + result.checked, resolved: total.resolved + result.resolved } : result;
@@ -299,6 +304,7 @@ function crystalsPassOptions(
   manager: StewardMemoryManager,
   analysisExecutable: boolean,
   pluginConfig?: UnblockMemoryConfig,
+  hostCredential?: HostDecisionCredential,
 ): CrystalsPassOptions {
   const decision = pluginConfig?.decisionModel;
   let credential: ReturnType<typeof resolveDecisionCredential> | undefined;
@@ -314,7 +320,7 @@ function crystalsPassOptions(
     syntheticInput: pluginConfig?.syntheticInput,
     ...(decision?.enabled && config.minClusterWorthiness > 0 ? {
       async clusterGate(previews, signal) {
-        const apiKey = await (credential ??= resolveDecisionCredential(decision).catch(() => undefined));
+        const apiKey = await (credential ??= resolveDecisionCredential(decision, hostCredential).catch(() => undefined));
         if (!apiKey || signal.aborted) return undefined;
         const result = await decideWithModel({ apiKey, endpoint: decision.endpoint, model: decision.model,
           timeoutMs: decision.timeoutMs || undefined, signal }, { members: previews }, crystalWorthiness);
@@ -413,10 +419,11 @@ function skillsNotDue(store: WorkStore, agentId: string): StewardSkillsPassResul
  * The production `scoreSkillCatalog` replay credential: the plugin's own `decisionModel` (endpoint, model, key). Undefined
  * (decisionModel disabled, or no key) makes the pass record `replay_unavailable` and skip description updates only.
  */
-async function skillReplayDecision(pluginConfig: UnblockMemoryConfig | undefined): Promise<SkillReplayDecision | undefined> {
+async function skillReplayDecision(pluginConfig: UnblockMemoryConfig | undefined,
+  hostCredential?: HostDecisionCredential): Promise<SkillReplayDecision | undefined> {
   const decision = pluginConfig?.decisionModel;
   if (!decision?.enabled) return undefined;
-  const apiKey = await resolveDecisionCredential(decision).catch(() => undefined);
+  const apiKey = await resolveDecisionCredential(decision, hostCredential).catch(() => undefined);
   return apiKey ? { apiKey, endpoint: decision.endpoint, model: decision.model } : undefined;
 }
 
@@ -559,7 +566,7 @@ export function createStewardRuntime(api: Pick<OpenClawPluginApi, "config" | "on
         const { manager, error } = await memory.getMemorySearchManager({ cfg: api.config, agentId });
         if (!manager) throw new Error(error ?? "memory manager unavailable");
         return save(lastCrystalsResults, await runCrystalsPass(crystalsPassOptions(crystals, common,
-          runner, manager, memory.analysisExecutable === true, options.pluginConfig)));
+          runner, manager, memory.analysisExecutable === true, options.pluginConfig, options.hostCredential)));
       }
       case OVERNIGHT_KIND: {
         if (!runner) break;
@@ -582,7 +589,7 @@ export function createStewardRuntime(api: Pick<OpenClawPluginApi, "config" | "on
         if (!runner || !memory?.skillCatalog || !skillsCorpusReady) break;
         if (!manual && !workDue(store, SKILLS_WORK_KIND, agentId)) return save(lastSkillsResults, skillsNotDue(store, agentId));
         const catalog = await memory.skillCatalog({ cfg: api.config, agentId });
-        const decision = await skillReplayDecision(options.pluginConfig);
+        const decision = await skillReplayDecision(options.pluginConfig, options.hostCredential);
         const sources = skillSources(options.pluginConfig, workspaceDirForAgent(api.config, agentId));
         return save(lastSkillsResults, await runStewardSkillsPass(skillsPassOptions(skills, common, runner, catalog, decision, sources)));
       }
@@ -1017,7 +1024,7 @@ export function registerStewardCli(
             await withStoreAsync(dbPath, async store => {
               const result = await runCrystalsPass(crystalsPassOptions(options.config.crystals, {
                 agentId: opts.agent, workStore: store, owner: `steward-cli:${process.pid}:${randomUUID()}`, ignoreDueAt: true,
-              }, runner, manager, memory?.analysisExecutable === true, options.pluginConfig));
+              }, runner, manager, memory?.analysisExecutable === true, options.pluginConfig, options.hostCredential));
               console.log(JSON.stringify(result, null, 2));
               if (result.status === "failed") process.exitCode = 1;
             });
@@ -1106,7 +1113,7 @@ export function registerStewardCli(
           await withStoreAsync(dbPath, async store => {
             const result = await runStewardSkillsPass(skillsPassOptions(options.config.skills, {
               agentId: opts.agent, workStore: store, owner: `steward-cli:${process.pid}:${randomUUID()}`, ignoreDueAt: true,
-            }, runner, catalog, await skillReplayDecision(options.pluginConfig), sources));
+            }, runner, catalog, await skillReplayDecision(options.pluginConfig, options.hostCredential), sources));
             console.log(JSON.stringify(result, null, 2));
             if (result.status === "failed") process.exitCode = 1;
           });

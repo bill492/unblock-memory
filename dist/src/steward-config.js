@@ -465,11 +465,19 @@ export function resolveStewardConfig(value) {
         skills: resolveSkills(c.skills),
     };
 }
-/** Bind the runner's resolveApiKey callback to its destination. Never inherit another origin's key. */
+/**
+ * Bind the runner's resolveApiKey callback to its destination. Never inherit another origin's key. Explicit
+ * `steward.apiKey`/`apiKeyFile` win (a missing file stays fail-closed). A same-origin endpoint shares the
+ * `decisionModel` credential path. A different origin with a host lookup (OODA) resolves its own: the ambient
+ * Codex key only when the Steward endpoint is the Codex origin, then the host's provider key for the Steward
+ * endpoint. Without a host lookup (OpenClaw, older OODA) a different origin still resolves nothing.
+ */
 export async function resolveStewardCredential(config, decision, hostCredential) {
     if (config.apiKey !== undefined || config.apiKeyFile !== undefined)
         return resolveDecisionCredential(config);
-    if (!config.enabled || new URL(config.endpoint).origin !== new URL(decision.endpoint).origin)
+    if (!config.enabled)
         return undefined;
-    return resolveDecisionCredential(decision, hostCredential);
+    if (new URL(config.endpoint).origin === new URL(decision.endpoint).origin)
+        return resolveDecisionCredential(decision, hostCredential);
+    return hostCredential ? resolveDecisionCredential({ enabled: true, endpoint: config.endpoint }, hostCredential) : undefined;
 }

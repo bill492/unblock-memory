@@ -150,6 +150,43 @@ test("credential overrides never inherit a decision key across origins or after 
   assert.equal(await resolveStewardCredential({ ...c, apiKeyFile: "/nonexistent/b2-test-secret" }, decision), undefined);
 });
 
+test("OODA host credentials resolve the Steward key per destination origin, after explicit config and the ambient Codex key", async t => {
+  const previous = process.env.CODEX_LB_API_KEY;
+  delete process.env.CODEX_LB_API_KEY;
+  t.after(() => { if (previous === undefined) delete process.env.CODEX_LB_API_KEY; else process.env.CODEX_LB_API_KEY = previous; });
+  const c = resolveStewardConfig({ enabled: true });
+  const other = { ...c, endpoint: "https://llm.example.test/v1/responses" };
+  const decision = { enabled: true, endpoint: "https://codex.unblocklabs.ai/v1/decisions", model: "d", timeoutMs: 1000 };
+  const asked: string[] = [];
+  const host = (endpoint: string) => {
+    asked.push(endpoint);
+    return new URL(endpoint).origin === "https://llm.example.test" ? "steward-host-key"
+      : new URL(endpoint).origin === "https://codex.unblocklabs.ai" ? "decision-host-key" : undefined;
+  };
+  // Same origin: the decisionModel path, looked up against the decision endpoint.
+  assert.equal(await resolveStewardCredential(c, decision, host), "decision-host-key");
+  assert.deepEqual(asked.splice(0), [decision.endpoint]);
+  // A different Steward origin looks up its own endpoint, never the decision endpoint's key.
+  assert.equal(await resolveStewardCredential(other, decision, host), "steward-host-key");
+  assert.deepEqual(asked.splice(0), [other.endpoint]);
+  assert.equal(await resolveStewardCredential({ ...other, endpoint: "https://unknown.test/v1/responses" }, decision, host), undefined);
+  asked.length = 0;
+  // Without a host lookup (OpenClaw, older OODA) a different origin still resolves nothing.
+  assert.equal(await resolveStewardCredential(other, { ...decision, apiKey: "decision-key" }), undefined);
+  assert.equal(await resolveStewardCredential(other, { ...decision, apiKey: "decision-key" }, () => undefined), undefined,
+    "an explicit decisionModel key never crosses to another origin");
+  // Explicit Steward config wins, and a missing explicit file stays fail-closed.
+  assert.equal(await resolveStewardCredential({ ...other, apiKey: "explicit" }, decision, host), "explicit");
+  assert.equal(await resolveStewardCredential({ ...other, apiKeyFile: "/nonexistent/b2-test-secret" }, decision, host), undefined);
+  assert.equal(await resolveStewardCredential({ ...other, enabled: false }, decision, host), undefined);
+  assert.deepEqual(asked, [], "explicit config, a missing explicit file and a disabled Steward never consult the host");
+  // The ambient Codex key outranks the host for a Codex-origin Steward endpoint.
+  process.env.CODEX_LB_API_KEY = "ambient-codex-key";
+  assert.equal(await resolveStewardCredential(c, { ...decision, endpoint: "https://decisions.example.test/v1/decisions" }, host),
+    "ambient-codex-key");
+  assert.deepEqual(asked, []);
+});
+
 test("host complete corrects invalid JSON once and accounts for both SDK completions", async () => {
   const calls: Parameters<Host>[0][] = [];
   const runner = createStewardRunner({ ...deps, useHostLlm: true, resolveApiKey: () => { throw new Error("direct auth not allowed"); },

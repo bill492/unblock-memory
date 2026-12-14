@@ -1,5 +1,6 @@
 import type { MatchableSignal, OodaHostContext, OodaSignals, SignalInput, SignalMatch } from "@unblocklabs/ooda-sdk";
 import { type Expectation, type ExpectationChatType } from "./expectations-store.js";
+import type { HostDecisionCredential } from "./decision-client.js";
 import { type ExpectationDecide, type ResolvedExpectation, type ResolveFromCaptainsLogOptions } from "./steward-expectations.js";
 /**
  * OODA Signal Bus bridge (consumer + surprise producer). Tails `host.signals` from a durable cursor, matches open
@@ -30,6 +31,8 @@ export type ExpectationSignalsOptions = {
         batchSize: number;
         allowedChatTypes?: readonly ExpectationChatType[];
         decide?: ExpectationDecide<SignalDecisionState>;
+        /** The host's provider key, consulted only after explicit `decisionModel` config and the ambient Codex key. */
+        hostCredential?: HostDecisionCredential;
     };
     now?: () => number;
 };

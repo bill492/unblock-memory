@@ -1,6 +1,7 @@
 import type { TranscriptReadLimits } from "./agent-transcript.js";
 import { DatabaseSync } from "node:sqlite";
 import type { UnblockMemoryConfig } from "./config.js";
+import { type HostDecisionCredential } from "./decision-client.js";
 import { type InsideOutSource, type InsideOutSourcePaths, type InsideOutTranscriptUnavailable, type UserTurnClassifier } from "./inside-out-sources.js";
 import { emotionBaselineHistory, type SentimentDriftOptions } from "./emotion-baselines.js";
 import { type SyntheticInputFilterConfig } from "./synthetic-input.js";
@@ -71,6 +72,8 @@ type InsideOutRunOptions = InsideOutSourcePaths & {
     heartbeatMs?: number;
     /** Live-transcript read limits (`0`/omitted = unlimited). */
     limits?: Omit<TranscriptReadLimits, "maxSeq">;
+    /** OODA host provider key, consulted only after explicit `decisionModel` config and the ambient Codex key. */
+    hostCredential?: HostDecisionCredential;
 };
 /**
  * Scheduled passes run only when the agent's `inside_out_grade` row is due, so repeated `gateway_start`

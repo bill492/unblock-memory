@@ -6,7 +6,7 @@ import { isInteractionCategory } from "./people-background.js";
 import type { Person, PersonDossier } from "./people-store.js";
 import type { QmdMemoryRuntime } from "./qmd-runtime.js";
 import type { getContext } from "./tool-context.js";
-import { resolveDecisionCredential } from "./decision-client.js";
+import { resolveDecisionCredential, type DecisionCredentialSource } from "./decision-client.js";
 
 /** `maxCitations: 0` = unlimited distinct evidence ranges per assertion (shared with `evidence-review.ts`). */
 type CitationLimits = { maxCitationLines: number; maxCitations: number };
@@ -28,6 +28,8 @@ export async function reviewPersonDossier(params: {
   agentName?: string;
   signal?: AbortSignal;
   limits?: Partial<CitationLimits>;
+  /** A host-bound credential lookup (OODA); defaults to explicit config, then the ambient Codex key. */
+  credential?: DecisionCredentialSource;
 }) {
   const unavailable = (reason: string) => ({ status: "unavailable" as const, needsReview: true, reason });
   const { config, runtime, active, person, dossier } = params;
@@ -65,7 +67,7 @@ export async function reviewPersonDossier(params: {
   const signal = params.signal ? AbortSignal.any([params.signal, deadline]) : deadline;
   try {
     signal.throwIfAborted();
-    const apiKey = await abortable(resolveDecisionCredential(config.decisionModel), signal);
+    const apiKey = await abortable(params.credential ? params.credential() : resolveDecisionCredential(config.decisionModel), signal);
     if (!apiKey) return unavailable("Decision model API key not configured; verify manually before saving");
     const { manager } = await abortable(runtime.getMemorySearchManager(active), signal);
     if (!manager) return unavailable("Memory index unavailable; verify manually before saving");

@@ -268,7 +268,8 @@ type ClEntry = { topic: string; summary: string; blocked?: boolean; sessionRefs:
  * A live-shaped agent: #fipl-customer-alerts carries Greg's approval, the memory database holds Fred's open [BLOCKED]
  * entry, and the Steward runner answers Captain's Log with `entries` (extraction / sweep calls return nothing).
  */
-function closeLoopHarness(t: TestContext, entries: ClEntry[], decide: CaptainsLogDecide, steward: Record<string, unknown> = {}) {
+function closeLoopHarness(t: TestContext, entries: ClEntry[], decide: CaptainsLogDecide | undefined, steward: Record<string, unknown> = {},
+  extra: Partial<RuntimeOptions> = {}) {
   const h = harness(t, { peopleShadow: { enabled: false }, outcomeLedger: { enabled: false }, ...steward }, root => {
     const workspaceDir = join(root, "workspace");
     mkdirSync(workspaceDir);
@@ -294,7 +295,8 @@ function closeLoopHarness(t: TestContext, entries: ClEntry[], decide: CaptainsLo
       pluginConfig: resolveConfig({}),
       transcriptDbForAgent: () => agentPath,
       workspaceDirForAgent: () => workspaceDir,
-      captainsLogDecide: decide,
+      ...(decide ? { captainsLogDecide: decide } : {}),
+      ...extra,
     };
   });
   seedBlocker(h.dbPath, "fred-1", "Fred order approval", "channel:slack:workspace:native-fipl");
@@ -648,7 +650,8 @@ test("memory-steward crystals --run reports an unavailable memory index; the tic
   assert.equal(existsSync(h.dbPath), false);
 });
 
-test("the Crystals runtime sends one compact d1.2 noul request and reuses its skip on the CLI", async t => {
+/** One worthiness-gated Crystals cluster; the runner fails the test if the gate ever lets it through to synthesis. */
+function crystalsGateHarness(t: TestContext, options: Pick<RuntimeOptions, "pluginConfig" | "hostCredential">) {
   const at = new Date().toISOString();
   const excerpts = ["Third-party service status", "Provider latency update", `API status api_key=sk-gate-secrets12345 ${"update ".repeat(100)}`];
   const members = excerpts.map((text, index) => {
@@ -665,7 +668,7 @@ test("the Crystals runtime sends one compact d1.2 noul request and reuses its sk
   };
   const fake = fakeMemory();
   const h = harness(t, { ...OTHER_PASSES_OFF, crystals: { enabled: true }, skills: { enabled: false } }, () => ({
-    pluginConfig: resolveConfig({ decisionModel: { apiKey: "test-crystal-gate-key" } }),
+    ...options,
     createRunner: () => runner,
     memory: () => ({
       ...fake.memory,
@@ -681,10 +684,15 @@ test("the Crystals runtime sends one compact d1.2 noul request and reuses its sk
       },
     }),
   }));
+  return { h, fetch, synthesized: () => synthesized };
+}
+
+test("the Crystals runtime sends one compact d1.2 noul request and reuses its skip on the CLI", async t => {
+  const { h, fetch, synthesized } = crystalsGateHarness(t, { pluginConfig: resolveConfig({ decisionModel: { apiKey: "test-crystal-gate-key" } }) });
   await h.runtime.tick();
   assert.partialDeepStrictEqual(h.runtime.lastCrystalsResults().get("main"), { status: "ok", synthesized: 0 });
   assert.partialDeepStrictEqual(await h.run("crystals", "--run", "true"), { status: "ok", synthesized: 0, skippedUnchanged: 1 });
-  assert.equal(synthesized, 0);
+  assert.equal(synthesized(), 0);
   assert.equal(fetch.mock.callCount(), 1);
   const [, init] = fetch.mock.calls[0]!.arguments;
   assert.equal(new Headers(init?.headers).get("authorization"), "Bearer test-crystal-gate-key");
@@ -1145,4 +1153,110 @@ test("a 30-day skills interval never reaches setInterval as-is (32-bit overflow 
   short.handlers.get("gateway_start")!();
   await short.runtime.tick();
   assert.equal(delays.at(-1), 5 * 60_000);
+});
+
+/* ═════════════════════════ OODA host provider credential ═════════════════════════ */
+
+/** Isolates the ambient Codex key so only explicit config and the host lookup can supply a decision credential. */
+function withoutAmbientCodexKey(t: TestContext) {
+  const previous = process.env.CODEX_LB_API_KEY;
+  delete process.env.CODEX_LB_API_KEY;
+  t.after(() => { if (previous !== undefined) process.env.CODEX_LB_API_KEY = previous; });
+}
+
+/** A host lookup that only answers for the default decision endpoint and records every endpoint it was asked about. */
+function hostLookup() {
+  const endpoints: string[] = [];
+  const hostCredential = (endpoint: string) => {
+    endpoints.push(endpoint);
+    return endpoint === resolveConfig({}).decisionModel.endpoint ? "host-provider-key" : undefined;
+  };
+  return { endpoints, hostCredential };
+}
+
+test("the Crystals worthiness gate resolves its d1.2 key via the host credential; a missing explicit key file never consults it", async t => {
+  withoutAmbientCodexKey(t);
+  const host = hostLookup();
+  const hosted = crystalsGateHarness(t, { pluginConfig: resolveConfig({ decisionModel: { enabled: true } }), hostCredential: host.hostCredential });
+  await hosted.h.runtime.tick();
+  assert.partialDeepStrictEqual(hosted.h.runtime.lastCrystalsResults().get("main"), { status: "ok", synthesized: 0 });
+  assert.equal(hosted.fetch.mock.callCount(), 1);
+  assert.equal(new Headers(hosted.fetch.mock.calls[0]!.arguments[1]?.headers).get("authorization"), "Bearer host-provider-key");
+  assert.deepEqual(host.endpoints, [resolveConfig({}).decisionModel.endpoint]);
+  assert.ok(hosted.h.warnings.every(message => !message.includes("host-provider-key")));
+
+  const missing = hostLookup();
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "steward-missing-key-")));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const closed = crystalsGateHarness(t, { pluginConfig: resolveConfig({ decisionModel: { enabled: true, apiKeyFile: join(root, "absent.key") } }),
+    hostCredential: missing.hostCredential });
+  await closed.h.runtime.tick();
+  // Without a key the gate abstains: the cluster reaches the (failing) runner instead of the decision model.
+  assert.equal(closed.fetch.mock.callCount(), 0);
+  assert.deepEqual(missing.endpoints, [], "a set apiKeyFile is fail-closed");
+});
+
+test("the Skills replay resolves its decision key via the host credential; a missing explicit key file stays replay_unavailable", async t => {
+  withoutAmbientCodexKey(t);
+  const runner: Pick<StewardRunner, "complete"> = { complete: async () => { throw new Error("unexpected model call"); } };
+  const skills = (decisionModel: Record<string, unknown>, hostCredential?: RuntimeOptions["hostCredential"]) => {
+    let ws!: ReturnType<typeof skillsWorkspace>;
+    const memory: StewardMemoryAccess = {
+      async getMemorySearchManager() { return { manager: null }; },
+      async skillCatalog() { return [{ name: "deploy", description: "Deploy things.", path: ws.live }]; },
+    };
+    return harness(t, OTHER_PASSES_OFF, root => {
+      ws = skillsWorkspace(root, { decisionModel: { enabled: true, ...decisionModel } });
+      return { pluginConfig: ws.pluginConfig, workspaceDirForAgent: () => ws.workspace, createRunner: () => runner, memory: () => memory,
+        ...(hostCredential ? { hostCredential } : {}) };
+    });
+  };
+  const host = hostLookup();
+  const hosted = skills({}, host.hostCredential);
+  await hosted.runtime.tick();
+  assert.partialDeepStrictEqual(hosted.runtime.lastSkillsResults().get("main"), { status: "ok", errors: [] },
+    "the host credential reaches the replay (no replay_unavailable)");
+  assert.deepEqual(host.endpoints, [resolveConfig({}).decisionModel.endpoint]);
+
+  const none = skills({});
+  await none.runtime.tick();
+  assert.deepEqual(none.runtime.lastSkillsResults().get("main")?.errors, ["description_update:*:replay_unavailable"],
+    "OpenClaw (no host lookup) and no ambient key: unchanged");
+
+  const missing = hostLookup();
+  const closed = skills({ apiKeyFile: join(realpathSync(tmpdir()), `steward-absent-${process.pid}.key`) }, missing.hostCredential);
+  await closed.runtime.tick();
+  assert.deepEqual(closed.runtime.lastSkillsResults().get("main")?.errors, ["description_update:*:replay_unavailable"]);
+  assert.deepEqual(missing.endpoints, [], "a set apiKeyFile is fail-closed");
+});
+
+test("the post-Captain's-Log expectation check resolves its d1.2 key via the host credential, fail-closed on a missing key file", async t => {
+  withoutAmbientCodexKey(t);
+  const tokens: string[] = [];
+  t.mock.method(globalThis, "fetch", async (...[, init]: Parameters<typeof globalThis.fetch>) => {
+    tokens.push(new Headers(init?.headers).get("authorization") ?? "");
+    const { questions } = JSON.parse(String(init?.body)) as { questions: Record<string, unknown> };
+    return Response.json({ model: "liquid/d1.2-ultra", answers: Object.fromEntries(Object.keys(questions).map(ref => [ref, {
+      type: "choice", choice: "still_open", confidence: 1, probabilities: { still_open: 1, resolved: 0, broken: 0 } }])) });
+  });
+  const host = hostLookup();
+  const hosted = closeLoopHarness(t, [APPROVAL], undefined, {}, { hostCredential: host.hostCredential });
+  await hosted.runtime.tick();
+  assert.equal(hosted.runtime.lastCaptainsLogResults().get("main")?.status, "appended");
+  assert.deepEqual(hosted.runtime.lastCaptainsLogResolutions().get("main"), { checked: 1, resolved: 0 });
+  assert.deepEqual([...new Set(tokens)], ["Bearer host-provider-key"]);
+  assert.deepEqual(host.endpoints, [resolveConfig({}).decisionModel.endpoint]);
+  assert.deepEqual(hosted.warnings, []);
+
+  tokens.length = 0;
+  const missing = hostLookup();
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "steward-missing-key-")));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const closed = closeLoopHarness(t, [APPROVAL], undefined, {}, { hostCredential: missing.hostCredential,
+    pluginConfig: resolveConfig({ decisionModel: { apiKeyFile: join(root, "absent.key") } }) });
+  await closed.runtime.tick();
+  assert.equal(closed.runtime.lastCaptainsLogResults().get("main")?.status, "appended");
+  assert.deepEqual(closed.runtime.lastCaptainsLogResolutions().get("main"), { checked: 0, resolved: 0, skipped: "no_credential" });
+  assert.deepEqual(tokens, []);
+  assert.deepEqual(missing.endpoints, [], "a set apiKeyFile is fail-closed");
 });
