@@ -21,6 +21,8 @@ type DecisionRequestOptions = {
 };
 export declare const DEFAULT_DECISION_MODEL: string;
 export declare function decisionModelScope(model?: string, endpoint?: string): string;
+/** The only origin that may use the ambient `CODEX_LB_API_KEY`. */
+export declare const CODEX_ORIGIN: string;
 /** A conservative estimate of serialized size, not a model-specific tokenizer. Non-ASCII is budgeted separately. */
 export declare function estimateDecisionTokens(value: unknown): number;
 /** A decision-model deadline: the request's own timeout, or the caller's timed-out signal. */
@@ -34,12 +36,22 @@ export declare function decisionErrorFields(error: unknown): {
     code?: string;
     status?: number;
 };
-/** Explicit credentials take precedence; a missing explicit file never selects another key. */
+/**
+ * A host-owned provider key lookup for the validated decision endpoint (e.g. OODA `resolveProviderCredential`).
+ * Returns `undefined` when the host has no unambiguous match. The key is never logged.
+ */
+export type HostDecisionCredential = (endpoint: string) => string | undefined;
+/**
+ * Resolution order: explicit inline `apiKey`, explicit `apiKeyFile` (a missing file never selects another key), the
+ * ambient `CODEX_LB_API_KEY` for the Codex origin only, then the host's provider key for the endpoint origin.
+ */
 export declare function resolveDecisionCredential(config: Pick<UnblockMemoryConfig["decisionModel"], "enabled" | "apiKey" | "apiKeyFile"> & {
     endpoint?: string;
-}): Promise<string | undefined>;
+}, hostCredential?: HostDecisionCredential): Promise<string | undefined>;
+/** A shared, already-bound credential lookup (e.g. explicit config, then ambient env, then the host's provider key). */
+export type DecisionCredentialSource = () => Promise<string | undefined>;
 /** One build's consumers share credential I/O, but their abort signals and later builds stay independent. */
-export declare function promptDecisionCredential(config: Parameters<typeof resolveDecisionCredential>[0]): () => Promise<string | undefined>;
+export declare function promptDecisionCredential(config: Parameters<typeof resolveDecisionCredential>[0], hostCredential?: HostDecisionCredential): () => Promise<string | undefined>;
 /** Stop inference before the delivery deadline so completed answers can be ranked and rendered. */
 export declare function decisionStageDeadline(signal: AbortSignal, budgetMs: number, renderReserveMs?: number, started?: number): {
     signal: AbortSignal;

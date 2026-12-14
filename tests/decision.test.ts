@@ -5,6 +5,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { LEGACY_SYSTEMONE_ENDPOINT } from "@unblocklabs/decisions";
 import { judgeMemoryPassage, judgeQuality, scoreSkillCatalog, memoryUsefulnessRequest } from "../src/decision-ranking.js";
+import { DEFAULTS } from "../src/defaults.js";
 import { decisionModelScope, matchesDecisionModel, requestDecision, resolveDecisionCredential } from "../src/decision-client.js";
 
 const config = { enabled: true, timeoutMs: 100 };
@@ -96,6 +97,49 @@ test("credentials ignore obsolete keys and do not send ambient Codex credentials
   delete process.env.CODEX_LB_API_KEY;
   assert.equal(await resolveDecisionCredential(config), undefined);
   assert.equal(await resolveDecisionCredential(legacy), undefined);
+});
+
+test("a host provider credential is the last resort after explicit config and the ambient Codex key", async (t) => {
+  const previousCodex = process.env.CODEX_LB_API_KEY;
+  t.after(() => {
+    if (previousCodex === undefined) delete process.env.CODEX_LB_API_KEY;
+    else process.env.CODEX_LB_API_KEY = previousCodex;
+  });
+  const dir = await mkdtemp(join(tmpdir(), "unblock-decision-host-key-"));
+  t.after(() => rm(dir, { recursive: true }));
+  const apiKeyFile = join(dir, "key");
+  const custom = { ...config, endpoint: "https://other.example/v1/decisions" };
+  const seen: string[] = [];
+  const host = (key: string | undefined) => (endpoint: string) => { seen.push(endpoint); return key; };
+
+  // An existing ambient Codex key keeps working exactly as before: the host is never consulted.
+  process.env.CODEX_LB_API_KEY = "codex-env-key";
+  assert.equal(await resolveDecisionCredential(config, host("host-key")), "codex-env-key", "ambient env outranks the host");
+  assert.equal(await resolveDecisionCredential(config, host("two words")), "codex-env-key", "a bad host key is never read");
+  assert.deepEqual(seen, [], "a resolved ambient key never consults the host");
+  // Custom origins never take the ambient key, so the host serves them.
+  assert.equal(await resolveDecisionCredential(custom, host(" host-key ")), "host-key", "host keys serve custom origins");
+  assert.equal(await resolveDecisionCredential(custom, host(undefined)), undefined, "custom origins never take ambient env");
+  assert.deepEqual(seen, [custom.endpoint, custom.endpoint], "the host sees the validated decision endpoint");
+
+  // Without the ambient key, the host is the fallback for the Codex origin too.
+  delete process.env.CODEX_LB_API_KEY;
+  seen.length = 0;
+  assert.equal(await resolveDecisionCredential(config, host(" host-key ")), "host-key", "the host fills in without .env");
+  assert.equal(await resolveDecisionCredential(config, host(undefined)), undefined, "an unmatched host resolves nothing");
+  assert.equal(await resolveDecisionCredential(config, host("  ")), undefined, "a blank host key resolves nothing");
+  await assert.rejects(resolveDecisionCredential(config, host("two words")), { code: "invalid_credential" });
+  assert.deepEqual(seen, Array(4).fill(DEFAULTS.decisionModel.endpoint));
+
+  process.env.CODEX_LB_API_KEY = "codex-env-key";
+  seen.length = 0;
+  assert.equal(await resolveDecisionCredential({ ...config, apiKey: "inline-key" }, host("host-key")), "inline-key");
+  assert.equal(await resolveDecisionCredential({ ...config, apiKeyFile }, host("host-key")), undefined,
+    "a missing explicit key file stays fail-closed");
+  await writeFile(apiKeyFile, "file-key\n");
+  assert.equal(await resolveDecisionCredential({ ...config, apiKeyFile }, host("host-key")), "file-key");
+  assert.equal(await resolveDecisionCredential({ ...config, enabled: false }, host("host-key")), undefined);
+  assert.deepEqual(seen, [], "explicit or disabled config never consults the host");
 });
 
 test("79 or 80 skills share one default decision request, with ranked and capped matches", async (t) => {

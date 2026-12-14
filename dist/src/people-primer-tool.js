@@ -24,7 +24,7 @@ function primerParameters({ maxCitationLines, maxCitations }) {
         }, { additionalProperties: false })),
     }, { additionalProperties: false });
 }
-export function registerPeoplePrimerTool(api, runtime, stores, config, limits, agentDisplayName) {
+export function registerPeoplePrimerTool(api, runtime, stores, config, limits, agentDisplayName, credential = () => resolveDecisionCredential(config.decisionModel)) {
     const running = new Set();
     const parameters = primerParameters(peopleCitationLimits(limits));
     const maxChars = config.people.whisperer.maxChars;
@@ -55,7 +55,7 @@ export function registerPeoplePrimerTool(api, runtime, stores, config, limits, a
                 const combined = signal ? AbortSignal.any([signal, deadline]) : deadline;
                 try {
                     combined.throwIfAborted();
-                    const apiKey = await abortable(resolveDecisionCredential(config.decisionModel), combined);
+                    const apiKey = await abortable(credential(), combined);
                     if (!apiKey)
                         return jsonResult({ status: "unavailable", reason: "Decision model API key not configured" });
                     const store = stores.get(active.agentId);

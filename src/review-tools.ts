@@ -7,7 +7,7 @@ import type { UnblockMemoryConfig } from "./config.js";
 import type { QmdMemoryRuntime } from "./qmd-runtime.js";
 import type { WhispererDiagnostics } from "./diagnostics.js";
 import { getContext } from "./tool-context.js";
-import { resolveDecisionCredential } from "./decision-client.js";
+import { resolveDecisionCredential, type DecisionCredentialSource } from "./decision-client.js";
 import { safetyStatus } from "./safety-whisperer.js";
 import { abortable } from "./abortable.js";
 
@@ -24,10 +24,10 @@ const noParameters = Type.Object({}, { additionalProperties: false });
 
 /** Bound initialization as well as inference, without cancelling shared managers. */
 export async function reviewRequestContext(runtime: QmdMemoryRuntime, active: NonNullable<ReturnType<typeof getContext>>,
-  decisionModel: UnblockMemoryConfig["decisionModel"], signal?: AbortSignal) {
+  decisionModel: UnblockMemoryConfig["decisionModel"], signal?: AbortSignal, credential?: DecisionCredentialSource) {
   const deadline = AbortSignal.timeout(DEFAULTS.review.toolTimeoutMs);
   const combined = signal ? AbortSignal.any([signal, deadline]) : deadline;
-  const apiKey = await abortable(resolveDecisionCredential(decisionModel), combined);
+  const apiKey = await abortable(credential ? credential() : resolveDecisionCredential(decisionModel), combined);
   if (!apiKey) return { status: "unavailable", reason: "Decision model API key not configured" } as const;
   const { manager } = await abortable(runtime.getMemorySearchManager(active), combined);
   if (!manager) return { status: "unavailable", reason: "Memory manager unavailable" } as const;
@@ -45,9 +45,10 @@ async function runReview(
   signal: AbortSignal | undefined,
   review: (manager: ReadyReview["manager"], request: ReviewRequest) => Promise<unknown>,
   unavailable: { status: "unavailable"; reason: string; needsReview?: true },
+  credential?: DecisionCredentialSource,
 ) {
   try {
-    const context = await reviewRequestContext(runtime, active, decisionModel, signal);
+    const context = await reviewRequestContext(runtime, active, decisionModel, signal, credential);
     if (context.status !== "ready") return jsonResult(context);
     const { status: _status, manager, ...request } = context;
     return jsonResult(await review(manager, request));
@@ -55,7 +56,8 @@ async function runReview(
 }
 
 export function registerReviewTools(api: Pick<OpenClawPluginApi, "registerTool" | "config">, runtime: QmdMemoryRuntime,
-  config: UnblockMemoryConfig, diagnostics: WhispererDiagnostics, includeDiagnostics = true) {
+  config: UnblockMemoryConfig, diagnostics: WhispererDiagnostics, includeDiagnostics = true,
+  credential: DecisionCredentialSource = () => resolveDecisionCredential(config.decisionModel)) {
   if (includeDiagnostics) api.registerTool(ctx => {
     const active = getContext(ctx);
     if (!active) return null;
@@ -65,12 +67,12 @@ export function registerReviewTools(api: Pick<OpenClawPluginApi, "registerTool" 
       parameters: noParameters,
       async execute(_id: string, params: unknown) {
         Value.Parse(noParameters, params);
-        let credential: "disabled" | "available" | "missing" | "unreadable" = "disabled";
+        let status: "disabled" | "available" | "missing" | "unreadable" = "disabled";
         if (config.decisionModel.enabled) {
-          try { credential = await resolveDecisionCredential(config.decisionModel) ? "available" : "missing"; }
-          catch { credential = "unreadable"; }
+          try { status = await credential() ? "available" : "missing"; }
+          catch { status = "unreadable"; }
         }
-        const result = { status: "ok", credential,
+        const result = { status: "ok", credential: status,
           enabled: { skill: config.skillWhisperer.enabled, memory: config.memoryWhisperer.enabled && config.decisionModel.enabled,
             complementaryHints: config.memoryWhisperer.complementaryHints, qualityAudit: config.qualityAudit.enabled, evidenceReview: config.evidenceReview.enabled,
             safety: config.safetyWhisperer.enabled, myTurn: config.myTurn.enabled && config.decisionModel.enabled },
@@ -96,7 +98,7 @@ export function registerReviewTools(api: Pick<OpenClawPluginApi, "registerTool" 
         if (!config.evidenceReview.enabled || !config.decisionModel.enabled) return jsonResult({ status: "disabled" });
         return runReview(runtime, active, config.decisionModel, signal,
           (manager, request) => manager.reviewClaim({ ...parsed, corpora: config.evidenceReview.corpora, ...request }),
-          { status: "unavailable", needsReview: true, reason: "Claim review failed or was cancelled; no claim verified" });
+          { status: "unavailable", needsReview: true, reason: "Claim review failed or was cancelled; no claim verified" }, credential);
       },
     };
   }, { names: ["memory_review_claim"] });
@@ -113,7 +115,7 @@ export function registerReviewTools(api: Pick<OpenClawPluginApi, "registerTool" 
         if (!config.qualityAudit.enabled || !config.decisionModel.enabled) return jsonResult({ status: "disabled" });
         return runReview(runtime, active, config.decisionModel, signal,
           (manager, request) => manager.reviewCluster({ ...parsed, corpora: config.qualityAudit.corpora, ...request }),
-          { status: "unavailable", reason: "Cluster review failed or was cancelled; no cluster judgment made" });
+          { status: "unavailable", reason: "Cluster review failed or was cancelled; no cluster judgment made" }, credential);
       },
     };
   }, { names: ["memory_review_cluster"] });

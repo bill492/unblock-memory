@@ -3,6 +3,7 @@ import { Value } from "typebox/value";
 import type { OpenClawPluginApi } from "openclaw/plugin-sdk/plugin-entry";
 import type { UnblockMemoryConfig } from "./config.js";
 import type { QmdMemoryRuntime } from "./qmd-runtime.js";
+import type { DecisionCredentialSource } from "./decision-client.js";
 import { getContext, type MemoryToolContext } from "./tool-context.js";
 import { reviewRequestContext } from "./review-tools.js";
 import { managerUnavailable, ISO_TIMESTAMP_PATTERN, type MemoryManager } from "./memory-tools.js";
@@ -158,7 +159,8 @@ const auditQualityParameters = Type.Object({
   }, { additionalProperties: false })),
 }, { additionalProperties: false });
 
-function createAuditQualityTool(runtime: QmdMemoryRuntime, ctx: MemoryToolContext, config: UnblockMemoryConfig) {
+function createAuditQualityTool(runtime: QmdMemoryRuntime, ctx: MemoryToolContext, config: UnblockMemoryConfig,
+  credential?: DecisionCredentialSource) {
   const active = getContext(ctx);
   if (!active) return null;
   return {
@@ -169,7 +171,7 @@ function createAuditQualityTool(runtime: QmdMemoryRuntime, ctx: MemoryToolContex
       const options = Value.Parse(auditQualityParameters, params);
       if (!config.qualityAudit.enabled || !config.decisionModel.enabled) return jsonResult({ status: "disabled" });
       try {
-        const context = await reviewRequestContext(runtime, active, config.decisionModel, signal);
+        const context = await reviewRequestContext(runtime, active, config.decisionModel, signal, credential);
         if (context.status !== "ready") return jsonResult(context);
         return jsonResult(await context.manager.auditQuality({
           ...options, corpora: config.qualityAudit.corpora, minNoise: config.qualityAudit.minNoise,
@@ -257,11 +259,12 @@ const updateMaintenanceTool = managerTool({
   },
 });
 
-export function registerCurationTools(api: Pick<OpenClawPluginApi, "registerTool">, runtime: QmdMemoryRuntime, config: UnblockMemoryConfig) {
+export function registerCurationTools(api: Pick<OpenClawPluginApi, "registerTool">, runtime: QmdMemoryRuntime, config: UnblockMemoryConfig,
+  credential?: DecisionCredentialSource) {
   registerManagerTool(api, runtime, reclusterTool);
   registerManagerTool(api, runtime, listClustersTool);
   registerManagerTool(api, runtime, fetchClusterTool);
-  api.registerTool((ctx) => createAuditQualityTool(runtime, ctx, config), { names: ["memory_audit_quality"] });
+  api.registerTool((ctx) => createAuditQualityTool(runtime, ctx, config, credential), { names: ["memory_audit_quality"] });
   registerManagerTool(api, runtime, listMaintenanceTool);
   registerManagerTool(api, runtime, updateMaintenanceTool);
 }

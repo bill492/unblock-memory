@@ -41,7 +41,8 @@ export function decisionModelScope(model = DEFAULT_DECISION_MODEL, endpoint = DE
   return sdkDecisionModelScope(model, endpoint);
 }
 
-const CODEX_ORIGIN = new URL(DEFAULT_DECISIONS_ENDPOINT).origin;
+/** The only origin that may use the ambient `CODEX_LB_API_KEY`. */
+export const CODEX_ORIGIN = new URL(DEFAULT_DECISIONS_ENDPOINT).origin;
 
 /** A conservative estimate of serialized size, not a model-specific tokenizer. Non-ASCII is budgeted separately. */
 export function estimateDecisionTokens(value: unknown): number {
@@ -78,9 +79,19 @@ export function decisionErrorFields(error: unknown): { code?: string; status?: n
   return { ...(code ? { code } : {}), ...(status !== undefined ? { status } : {}) };
 }
 
-/** Explicit credentials take precedence; a missing explicit file never selects another key. */
+/**
+ * A host-owned provider key lookup for the validated decision endpoint (e.g. OODA `resolveProviderCredential`).
+ * Returns `undefined` when the host has no unambiguous match. The key is never logged.
+ */
+export type HostDecisionCredential = (endpoint: string) => string | undefined;
+
+/**
+ * Resolution order: explicit inline `apiKey`, explicit `apiKeyFile` (a missing file never selects another key), the
+ * ambient `CODEX_LB_API_KEY` for the Codex origin only, then the host's provider key for the endpoint origin.
+ */
 export async function resolveDecisionCredential(
   config: Pick<UnblockMemoryConfig["decisionModel"], "enabled" | "apiKey" | "apiKeyFile"> & { endpoint?: string },
+  hostCredential?: HostDecisionCredential,
 ): Promise<string | undefined> {
   if (!config.enabled) return undefined;
   if (config.apiKey !== undefined) {
@@ -93,19 +104,32 @@ export async function resolveDecisionCredential(
   }
   const endpoint = validateDecisionEndpoint(config.endpoint ?? DEFAULTS.decisionModel.endpoint);
   const codex = new URL(endpoint).origin === CODEX_ORIGIN;
-  return resolveDecisionApiKey(resolveDecisionConfig({
+  const resolved = resolveDecisionConfig({
     endpoint,
     model: DEFAULT_DECISION_MODEL,
     apiKeyFile: config.apiKeyFile,
     ambientEnvKeys: codex ? ["CODEX_LB_API_KEY"] : [],
     fileEnvKeys: codex ? ["CODEX_LB_API_KEY"] : ["CODEX_LB_API_KEY", "DECISION_MODEL_API_KEY"],
-  }));
+  });
+  const key = await resolveDecisionApiKey(resolved);
+  // An explicit key file stays fail-closed; an existing ambient key keeps precedence over the host fallback.
+  if (key || config.apiKeyFile !== undefined || !hostCredential) return key;
+  const hosted = hostCredential(endpoint)?.trim();
+  if (!hosted) return undefined;
+  if (/\s/u.test(hosted)) {
+    throw new DecisionError("Host provider credential must not contain whitespace", "invalid_credential");
+  }
+  return hosted;
 }
 
+/** A shared, already-bound credential lookup (e.g. explicit config, then ambient env, then the host's provider key). */
+export type DecisionCredentialSource = () => Promise<string | undefined>;
+
 /** One build's consumers share credential I/O, but their abort signals and later builds stay independent. */
-export function promptDecisionCredential(config: Parameters<typeof resolveDecisionCredential>[0]) {
+export function promptDecisionCredential(config: Parameters<typeof resolveDecisionCredential>[0],
+  hostCredential?: HostDecisionCredential) {
   let pending: ReturnType<typeof resolveDecisionCredential> | undefined;
-  return () => pending ??= resolveDecisionCredential(config);
+  return () => pending ??= resolveDecisionCredential(config, hostCredential);
 }
 
 /** Stop inference before the delivery deadline so completed answers can be ranked and rendered. */

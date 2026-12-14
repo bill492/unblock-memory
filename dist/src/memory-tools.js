@@ -180,7 +180,7 @@ function formatSearchResponse(search) {
         details: payload,
     };
 }
-export function createSearchTool(runtime, ctx, decisionModel, retrieval, diagnostics, recallLedger, fallback, host = "openclaw") {
+export function createSearchTool(runtime, ctx, decisionModel, retrieval, diagnostics, recallLedger, fallback, host = "openclaw", credential) {
     const active = getContext(ctx);
     if (!active)
         return null;
@@ -227,7 +227,7 @@ export function createSearchTool(runtime, ctx, decisionModel, retrieval, diagnos
                 request.queries = queries;
                 let apiKey;
                 try {
-                    apiKey = await resolveDecisionCredential(decisionModel);
+                    apiKey = await (credential ? credential() : resolveDecisionCredential(decisionModel));
                 }
                 catch { /* Explicit search can still return local evidence; never expose credential errors. */ }
                 signal?.throwIfAborted();

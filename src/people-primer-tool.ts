@@ -7,7 +7,7 @@ import type { UnblockMemoryConfig } from "./config.js";
 import type { PeopleStorePool as PeopleStores } from "./people-store-pool.js";
 import type { QmdMemoryRuntime } from "./qmd-runtime.js";
 import { getContext, type AgentDisplayName } from "./tool-context.js";
-import { resolveDecisionCredential } from "./decision-client.js";
+import { resolveDecisionCredential, type DecisionCredentialSource } from "./decision-client.js";
 import { primePersonDossier } from "./people-primer.js";
 import { abortable } from "./abortable.js";
 import { backgroundWordCount, PEOPLE_BACKGROUND_MAX_WORDS } from "./people-background.js";
@@ -31,7 +31,8 @@ function primerParameters({ maxCitationLines, maxCitations }: ReturnType<typeof 
 }
 
 export function registerPeoplePrimerTool(api: Pick<OpenClawPluginApi, "registerTool">, runtime: QmdMemoryRuntime, stores: PeopleStores, config: UnblockMemoryConfig,
-  limits?: Parameters<typeof peopleCitationLimits>[0], agentDisplayName?: AgentDisplayName) {
+  limits?: Parameters<typeof peopleCitationLimits>[0], agentDisplayName?: AgentDisplayName,
+  credential: DecisionCredentialSource = () => resolveDecisionCredential(config.decisionModel)) {
   const running = new Set<string>();
   const parameters = primerParameters(peopleCitationLimits(limits));
   const maxChars = config.people.whisperer.maxChars;
@@ -59,7 +60,7 @@ export function registerPeoplePrimerTool(api: Pick<OpenClawPluginApi, "registerT
         const combined = signal ? AbortSignal.any([signal, deadline]) : deadline;
         try {
           combined.throwIfAborted();
-          const apiKey = await abortable(resolveDecisionCredential(config.decisionModel), combined);
+          const apiKey = await abortable(credential(), combined);
           if (!apiKey) return jsonResult({ status: "unavailable", reason: "Decision model API key not configured" });
           const store = stores.get(active.agentId);
           const person = store.getPerson(personId);

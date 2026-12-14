@@ -3,8 +3,9 @@ import type { UnblockMemoryConfig } from "./config.js";
 import type { QmdMemoryRuntime } from "./qmd-runtime.js";
 import type { WhispererDiagnostics } from "./diagnostics.js";
 import { getContext } from "./tool-context.js";
+import { type DecisionCredentialSource } from "./decision-client.js";
 /** Bound initialization as well as inference, without cancelling shared managers. */
-export declare function reviewRequestContext(runtime: QmdMemoryRuntime, active: NonNullable<ReturnType<typeof getContext>>, decisionModel: UnblockMemoryConfig["decisionModel"], signal?: AbortSignal): Promise<{
+export declare function reviewRequestContext(runtime: QmdMemoryRuntime, active: NonNullable<ReturnType<typeof getContext>>, decisionModel: UnblockMemoryConfig["decisionModel"], signal?: AbortSignal, credential?: DecisionCredentialSource): Promise<{
     readonly status: "unavailable";
     readonly reason: "Decision model API key not configured";
     readonly manager?: undefined;
@@ -32,4 +33,4 @@ export declare function reviewRequestContext(runtime: QmdMemoryRuntime, active: 
     readonly timeoutMs: number;
     reason?: undefined;
 }>;
-export declare function registerReviewTools(api: Pick<OpenClawPluginApi, "registerTool" | "config">, runtime: QmdMemoryRuntime, config: UnblockMemoryConfig, diagnostics: WhispererDiagnostics, includeDiagnostics?: boolean): void;
+export declare function registerReviewTools(api: Pick<OpenClawPluginApi, "registerTool" | "config">, runtime: QmdMemoryRuntime, config: UnblockMemoryConfig, diagnostics: WhispererDiagnostics, includeDiagnostics?: boolean, credential?: DecisionCredentialSource): void;

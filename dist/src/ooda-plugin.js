@@ -13,13 +13,13 @@ import { PeopleStorePool } from "./people-store-pool.js";
 import { oodaSlackDirectory } from "./ooda-slack-directory.js";
 import { WhispererDiagnostics } from "./diagnostics.js";
 import { createWhispererPrompt } from "./whisperer-prompt.js";
-import { registerMemoryWhisperer } from "./memory-whisperer.js";
+import { registerMemoryWhisperer, warnIfMemoryWhispererCredentialMissing } from "./memory-whisperer.js";
 import { registerSkillWhisperer } from "./skill-whisperer.js";
 import { registerMyTurn } from "./my-turn.js";
 import { registerSafetyWhisperer } from "./safety-whisperer.js";
 import { createExpectationsWhisperer } from "./expectations-whisperer.js";
 import { createExpectationSignals } from "./ooda-signals-bridge.js";
-import { promptDecisionCredential } from "./decision-client.js";
+import { promptDecisionCredential, resolveDecisionCredential } from "./decision-client.js";
 import { HOT_PATH_BUSY_TIMEOUT_MS } from "./memory-database.js";
 import { nonBlank, record } from "./guards.js";
 import { createDisposableLongSignal, setLongInterval } from "./long-timer.js";
@@ -185,6 +185,25 @@ function wakeHooks(host) {
         },
     };
 }
+/**
+ * Newer OODA hosts expose an optional `resolveProviderCredential` (a configured provider key matched by name or normalized
+ * URL origin, `undefined` when ambiguous or unconfigured). Older SDKs lack it, so detect it at runtime instead of
+ * depending on a newer SDK type. A throwing or non-string lookup counts as unavailable and its error is never logged.
+ */
+function hostProviderCredential(host) {
+    const lookup = host.resolveProviderCredential;
+    if (typeof lookup !== "function")
+        return undefined;
+    return baseUrl => {
+        try {
+            const key = lookup.call(host, { baseUrl });
+            return typeof key === "string" ? key : undefined;
+        }
+        catch {
+            return undefined;
+        }
+    };
+}
 function instance(host, settings, diagnostics) {
     const { config, env } = settings;
     const lifetime = new AbortController();
@@ -198,6 +217,9 @@ function instance(host, settings, diagnostics) {
     const i = { cfg: {}, agentId: env.agentId };
     const agentName = () => host.agentName?.trim() || env.agentId;
     const dbPathForAgent = () => env.dbPath;
+    // Explicit apiKey/apiKeyFile, then ambient CODEX_LB_API_KEY (Codex origin only), then the host's provider key.
+    const hostCredential = hostProviderCredential(host);
+    const decisionCredential = () => resolveDecisionCredential(config.decisionModel, hostCredential);
     let reader;
     const sessionScope = context => settings.scopeFor(context?.oodaConversationId)?.session;
     const runtime = new QmdMemoryRuntime({
@@ -225,7 +247,7 @@ function instance(host, settings, diagnostics) {
     const stores = new PeopleStorePool(dbPathForAgent, peopleStoreOptions(config.people));
     const runner = createStewardRunner({ config: config.steward,
         // The Steward scheduler's on/off switch is independent of an explicit investigation or operator run.
-        resolveApiKey: () => resolveStewardCredential({ ...config.steward, enabled: true }, config.decisionModel) });
+        resolveApiKey: () => resolveStewardCredential({ ...config.steward, enabled: true }, config.decisionModel, hostCredential) });
     let deepThoughtStore;
     const synthesisScope = (identity) => settings.scopeFor(identity.conversationId)
         ? deepThoughtAudienceKey(identity) : `ooda:${env.agentId}`;
@@ -239,7 +261,7 @@ function instance(host, settings, diagnostics) {
             }
         }
         return { runtime, runner, lifetime: signal, config: config.steward.deepThought, decisionModel: config.decisionModel,
-            people: { enabled: config.people.enabled, stores }, store: deepThoughtStore,
+            resolveCredential: decisionCredential, people: { enabled: config.people.enabled, stores }, store: deepThoughtStore,
             getCollectionGenerations: async (corpora) => await runtime.committedCollectionGenerations(i, corpora) ?? {},
             audienceKey: ({ agentId, requestContext, requesterSenderId }) => synthesisScope({
                 agentId, conversationId: requestContext.oodaConversationId, sessionKey: requestContext.sessionKey,
@@ -266,7 +288,7 @@ function instance(host, settings, diagnostics) {
         };
     }
     const tools = new Map([
-        ["memory_search", ctx => createSearchTool(runtime, ctx, config.decisionModel, config.retrieval, diagnostics, searchLedger, fallback, "ooda")],
+        ["memory_search", ctx => createSearchTool(runtime, ctx, config.decisionModel, config.retrieval, diagnostics, searchLedger, fallback, "ooda", decisionCredential)],
         ["memory_get", ctx => createGetTool(runtime, ctx, ledger, fallback, "ooda")],
         ["memory_sync_sessions", ctx => createSyncSessionsTool(runtime, ctx)],
         ["memory_sync_status", ctx => createSyncStatusTool(runtime, ctx)],
@@ -284,13 +306,13 @@ function instance(host, settings, diagnostics) {
         },
     };
     registerPeopleTools(registrar, stores, config, runtime, ctx => oodaSlackDirectory(host, ctx.messageChannel === "slack" ? ctx.agentAccountId : undefined), agentName, "ooda");
-    registerPeoplePrimerTool(registrar, runtime, stores, config, undefined, agentName);
+    registerPeoplePrimerTool(registrar, runtime, stores, config, undefined, agentName, decisionCredential);
     registerEventsTools(registrar, config.eventsTools, ctx => ({
         agentId: env.agentId, transcriptSource: env.transcriptSource, allowedChatTypes: config.eventsTools.chatTypes,
         callerSessionId: ctx.sessionId, conversationVisible: settings.scopeFor(ctx.oodaConversationId)?.conversation,
     }), true);
-    registerCurationTools(registrar, runtime, config);
-    registerReviewTools({ ...registrar, config: i.cfg }, runtime, config, diagnostics, false);
+    registerCurationTools(registrar, runtime, config, decisionCredential);
+    registerReviewTools({ ...registrar, config: i.cfg }, runtime, config, diagnostics, false, decisionCredential);
     tools.set("deep_thought", ctx => createDeepThoughtTool(ctx, deepThought));
     const whisperers = {
         memory: registerMemoryWhisperer(hooks, runtime, { ...w, maxHints: w.maxHints || Infinity }, config.decisionModel, diagnostics, ledger, buildMemoryWhispererOptions({
@@ -314,7 +336,7 @@ function instance(host, settings, diagnostics) {
         expectations: config.expectationsWhisperer.enabled ? createExpectationsWhisperer(hooks, dbPathForAgent, { ...config.expectationsWhisperer, allAudiences: id => !settings.scopeFor(id) }) : undefined,
         safety: registerSafetyWhisperer(hooks, config, diagnostics, "ooda"),
     };
-    const credentialForBuild = () => promptDecisionCredential(config.decisionModel);
+    const credentialForBuild = () => promptDecisionCredential(config.decisionModel, hostCredential);
     const buildWhisperers = createWhispererPrompt(host.logger, whisperers, config.whispererTriggers, observeTurn, undefined, credentialForBuild);
     const buildSafety = whisperers.safety && createWhispererPrompt(host.logger, { safety: whisperers.safety }, config.whispererTriggers, undefined, undefined, credentialForBuild);
     const peopleInventory = createOodaPeopleInventory(settings);
@@ -364,6 +386,12 @@ function instance(host, settings, diagnostics) {
         if (unsubscribe)
             disposers.push(unsubscribe);
         signalsBridge?.start();
+        // Once per started instance (a reload re-checks): otherwise a missing key only shows up as per-turn info skips.
+        void track(warnIfMemoryWhispererCredentialMissing({
+            config: w, decisionModel: config.decisionModel, resolve: decisionCredential, hostProviders: hostCredential !== undefined,
+            warn: message => { if (!signal.aborted)
+                host.logger.warn(message); },
+        })).catch(warn);
         if (settings.intervalMs) {
             const interval = setLongInterval(() => coalescer.queue(true), settings.intervalMs, { unref: true });
             disposers.push(() => interval.clear());

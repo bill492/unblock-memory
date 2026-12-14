@@ -11,7 +11,7 @@ import { QmdMemoryRuntime } from "./runtime.js";
 import { registerSkillWhisperer } from "./skill-whisperer.js";
 import { registerSafetyWhisperer } from "./safety-whisperer.js";
 import { registerMyTurn } from "./my-turn.js";
-import { registerMemoryWhisperer } from "./memory-whisperer.js";
+import { registerMemoryWhisperer, warnIfMemoryWhispererCredentialMissing } from "./memory-whisperer.js";
 import { registerWhispererPrompt } from "./whisperer-prompt.js";
 import { createExpectationsWhisperer } from "./expectations-whisperer.js";
 import { getContext, runtimeConfig } from "./tool-context.js";
@@ -21,7 +21,7 @@ import { registerCurationTools } from "./curation-tools.js";
 import { registerResponseAudit } from "./response-runtime.js";
 import { registerInsideOut } from "./inside-out-runtime.js";
 import { resolveTimezone } from "./session-projector.js";
-import { promptDecisionCredential } from "./decision-client.js";
+import { promptDecisionCredential, resolveDecisionCredential } from "./decision-client.js";
 import { scheduleO200kWarmup } from "./o200k.js";
 import { registerExtraction } from "./extraction-runtime.js";
 import { registerPeopleLearning, registerPeopleLearningCli } from "./people-learning-runtime.js";
@@ -229,6 +229,15 @@ export function registerUnblockMemory(api) {
     const hooks = api.config?.plugins?.entries?.["unblock-memory"]?.hooks;
     const hostDeadlineMs = hooks?.timeouts?.before_prompt_build || hooks?.timeoutMs || HOST_PROMPT_HOOK_TIMEOUT_MS;
     const whispererDeadlineMs = Math.min(hostDeadlineMs, MAX_TIMEOUT_MS);
+    if (whisperer.enabled && config.decisionModel.enabled) {
+        // One gateway-start probe: otherwise a missing key only shows up as per-turn info-level credential skips.
+        api.on("gateway_start", () => {
+            void warnIfMemoryWhispererCredentialMissing({
+                config: whisperer, decisionModel: config.decisionModel,
+                resolve: () => resolveDecisionCredential(config.decisionModel), warn: message => api.logger.warn(message),
+            }).catch(() => { });
+        });
+    }
     registerWhispererPrompt(api, {
         memory: registerMemoryWhisperer(api, runtime, {
             ...whisperer,

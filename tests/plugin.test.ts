@@ -698,6 +698,51 @@ test("an explicit Skill Whisperer enable without a skills corpus warns instead o
   }
 });
 
+test("an enabled memory_whisperer warns once at gateway start when no decision credential resolves", async t => {
+  const previousCodex = process.env.CODEX_LB_API_KEY;
+  t.after(() => {
+    if (previousCodex === undefined) delete process.env.CODEX_LB_API_KEY;
+    else process.env.CODEX_LB_API_KEY = previousCodex;
+  });
+  const missing = /memory_whisperer is enabled but no decision-model credential resolves/u;
+  const start = async (memoryWhisperer: Record<string, unknown>, decisionModel: Record<string, unknown> = {}) => {
+    const warnings: string[] = [], handlers = new Map<string, ((event: unknown, ctx: unknown) => unknown)[]>();
+    const previousStateDir = process.env.OPENCLAW_STATE_DIR;
+    process.env.OPENCLAW_STATE_DIR = await tempDir(t, "unblock-memory-plugin-whisperer-key-");
+    try {
+      registerUnblockMemory({
+        pluginConfig: { corpora: [{ name: "memory", kind: "files", paths: ["MEMORY.md"] }], steward: { enabled: false },
+          expectationsWhisperer: { enabled: false }, decisionModel, memoryWhisperer: { corpora: ["memory"], ...memoryWhisperer } },
+        config: {}, registrationMode: "full",
+        on(name: string, handler: (event: unknown, ctx: unknown) => unknown) { handlers.set(name, [...(handlers.get(name) ?? []), handler]); },
+        registerCli() {}, registerService() {}, registerGatewayMethod() {}, registerMemoryCapability() {}, registerTool() {},
+        logger: { warn(message: string) { warnings.push(message); }, info() {}, debug() {}, error() {} },
+      } as unknown as OpenClawPluginApi);
+    } finally {
+      if (previousStateDir === undefined) delete process.env.OPENCLAW_STATE_DIR;
+      else process.env.OPENCLAW_STATE_DIR = previousStateDir;
+    }
+    t.after(async () => { for (const handler of handlers.get("gateway_stop") ?? []) await handler({}, {}); });
+    for (const handler of handlers.get("gateway_start") ?? []) await handler({}, {});
+    // The probe resolves off the gateway-start path; give its credential lookup a few turns to settle.
+    for (let i = 0; i < 20 && !warnings.some(w => missing.test(w)); i++) await new Promise(resolve => setTimeout(resolve, 5));
+    return warnings.filter(w => missing.test(w));
+  };
+
+  delete process.env.CODEX_LB_API_KEY;
+  const [warning, ...rest] = await start({ enabled: true });
+  assert.ok(warning, "a dead memory recall is loud at startup");
+  assert.deepEqual(rest, [], "exactly one startup warning");
+  assert.match(warning, /decisionModel\.apiKeyFile/u);
+  assert.match(warning, /CODEX_LB_API_KEY/u);
+  assert.doesNotMatch(warning, /runtime\.providers/u, "OpenClaw has no host provider capability to suggest");
+  assert.deepEqual(await start({ enabled: false }), [], "a disabled whisperer never probes");
+  assert.deepEqual(await start({ enabled: true }, { enabled: false }), [], "a disabled decision model never probes");
+  assert.deepEqual(await start({ enabled: true }, { apiKey: "inline-config-key" }), []);
+  process.env.CODEX_LB_API_KEY = "ambient-codex-key";
+  assert.deepEqual(await start({ enabled: true }), [], "the ambient Codex key resolves");
+});
+
 test("steward: memory-steward CLI always registers; deep_thought and the shadow loop default on and honor opt-out", () => {
   const register = (pluginConfig: Record<string, unknown>, registrationMode = "full") => {
     const tools: string[] = [], cli: string[] = [], hooks: string[] = [];

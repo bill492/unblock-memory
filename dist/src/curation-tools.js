@@ -108,7 +108,7 @@ const auditQualityParameters = Type.Object({
         documentId: Type.Integer({ minimum: 1 }), seq: Type.Integer({ minimum: 0 }),
     }, { additionalProperties: false })),
 }, { additionalProperties: false });
-function createAuditQualityTool(runtime, ctx, config) {
+function createAuditQualityTool(runtime, ctx, config, credential) {
     const active = getContext(ctx);
     if (!active)
         return null;
@@ -121,7 +121,7 @@ function createAuditQualityTool(runtime, ctx, config) {
             if (!config.qualityAudit.enabled || !config.decisionModel.enabled)
                 return jsonResult({ status: "disabled" });
             try {
-                const context = await reviewRequestContext(runtime, active, config.decisionModel, signal);
+                const context = await reviewRequestContext(runtime, active, config.decisionModel, signal, credential);
                 if (context.status !== "ready")
                     return jsonResult(context);
                 return jsonResult(await context.manager.auditQuality({
@@ -192,11 +192,11 @@ const updateMaintenanceTool = managerTool({
         return jsonResult(updated ? { status: "ok", task: updated } : { status: "not_found" });
     },
 });
-export function registerCurationTools(api, runtime, config) {
+export function registerCurationTools(api, runtime, config, credential) {
     registerManagerTool(api, runtime, reclusterTool);
     registerManagerTool(api, runtime, listClustersTool);
     registerManagerTool(api, runtime, fetchClusterTool);
-    api.registerTool((ctx) => createAuditQualityTool(runtime, ctx, config), { names: ["memory_audit_quality"] });
+    api.registerTool((ctx) => createAuditQualityTool(runtime, ctx, config, credential), { names: ["memory_audit_quality"] });
     registerManagerTool(api, runtime, listMaintenanceTool);
     registerManagerTool(api, runtime, updateMaintenanceTool);
 }

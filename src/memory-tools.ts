@@ -13,7 +13,7 @@ import { prepareQueryConversation, QueryInputBudgetError } from "./query-contrac
 import { selectJudgeConversation } from "./judge-context.js";
 import type { RetrievalObservation } from "./retrieval-telemetry.js";
 import { unaccounted } from "./retrieval-timing.js";
-import { resolveDecisionCredential } from "./decision-client.js";
+import { resolveDecisionCredential, type DecisionCredentialSource } from "./decision-client.js";
 import { QmdLaneQueryError, validateLaneQuery } from "./memory-candidates.js";
 import { abortedByTimeout } from "./abortable.js";
 import { nonBlank } from "./guards.js";
@@ -263,6 +263,7 @@ export function createSearchTool(
   recallLedger?: RecallLedgerSink,
   fallback?: FallbackSearchTracker,
   host: "openclaw" | "ooda" = "openclaw",
+  credential?: DecisionCredentialSource,
 ): AnyAgentTool | null {
   const active = getContext(ctx);
   if (!active) return null;
@@ -317,7 +318,7 @@ export function createSearchTool(
         fallbackQuery = `${queries.vec} [bm25: ${queries.lex}]`;
         request.queries = queries;
         let apiKey: string | undefined;
-        try { apiKey = await resolveDecisionCredential(decisionModel); }
+        try { apiKey = await (credential ? credential() : resolveDecisionCredential(decisionModel)); }
         catch { /* Explicit search can still return local evidence; never expose credential errors. */ }
         signal?.throwIfAborted();
         const { manager, error } = await runtime.getMemorySearchManager(active);

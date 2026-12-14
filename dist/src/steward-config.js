@@ -466,10 +466,10 @@ export function resolveStewardConfig(value) {
     };
 }
 /** Bind the runner's resolveApiKey callback to its destination. Never inherit another origin's key. */
-export async function resolveStewardCredential(config, decision) {
+export async function resolveStewardCredential(config, decision, hostCredential) {
     if (config.apiKey !== undefined || config.apiKeyFile !== undefined)
         return resolveDecisionCredential(config);
     if (!config.enabled || new URL(config.endpoint).origin !== new URL(decision.endpoint).origin)
         return undefined;
-    return resolveDecisionCredential(decision);
+    return resolveDecisionCredential(decision, hostCredential);
 }

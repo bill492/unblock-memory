@@ -1,5 +1,5 @@
 import { DEFAULTS } from "./defaults.js";
-import { decisionErrorFields, decisionStageDeadline, resolveDecisionCredential, DecisionRequestError } from "./decision-client.js";
+import { CODEX_ORIGIN, decisionErrorFields, decisionStageDeadline, resolveDecisionCredential, DecisionRequestError } from "./decision-client.js";
 import { complementaryIndices, reviewMemoryRedundancy } from "./decision-review.js";
 import { ApiQueryGenerator, fallbackQueries, QueryApiError, visibleQueryConversation } from "./query-generator.js";
 import { queryUserText } from "./response-text.js";
@@ -384,6 +384,42 @@ function finalizeTurnDiagnostics(params) {
     });
     if (signal.aborted)
         diagnostics?.record(agentId, "memory", timedOut ? "timed_out" : "cancelled");
+}
+/**
+ * One startup probe of the real credential resolver. Without a key every turn skips at `stage: "credentials"`, which is
+ * only visible per turn at info level, so an enabled Memory Whisperer that cannot resolve one warns once, loudly.
+ * The message names configuration surfaces only: never a key, file path or resolver error text.
+ */
+export async function warnIfMemoryWhispererCredentialMissing(params) {
+    const { config, decisionModel } = params;
+    if (!config.enabled || !decisionModel.enabled)
+        return false;
+    let failure;
+    try {
+        if (await params.resolve())
+            return false;
+    }
+    catch (error) {
+        failure = decisionErrorFields(error).code ?? "error";
+    }
+    let origin = "the configured decision endpoint";
+    try {
+        origin = new URL(decisionModel.endpoint).origin;
+    }
+    catch { }
+    // Explicit settings take precedence and never fall back, so only fixing (or removing) them helps.
+    const fix = decisionModel.apiKey !== undefined
+        ? "decisionModel.apiKey is set but blank or invalid; set a valid key or remove it"
+        : decisionModel.apiKeyFile !== undefined
+            ? "decisionModel.apiKeyFile is set but missing, empty or unreadable and never falls back; fix that file or remove the setting"
+            : [
+                "set decisionModel.apiKeyFile to an absolute path of a file holding the key",
+                ...(params.hostProviders ? [`configure a host runtime.providers entry whose baseUrl matches ${origin}`] : []),
+                `export CODEX_LB_API_KEY (used only for ${CODEX_ORIGIN})`,
+            ].join("; or ");
+    params.warn(`unblock-memory memory_whisperer is enabled but no decision-model credential resolves for ${origin}` +
+        (failure ? ` (credential error: ${failure})` : "") + `; memory recall will be skipped on every turn. To fix: ${fix}.`);
+    return true;
 }
 export function registerMemoryWhisperer(api, runtime, config, decisionModel, diagnostics, recallLedger, options = {}) {
     if (!config.enabled || !decisionModel.enabled)

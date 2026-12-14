@@ -77,5 +77,17 @@ type RecallLedgerSink = {
     writer: RecallLedgerWriter;
     dbPathForAgent: (agentId: string) => string;
 };
+/**
+ * One startup probe of the real credential resolver. Without a key every turn skips at `stage: "credentials"`, which is
+ * only visible per turn at info level, so an enabled Memory Whisperer that cannot resolve one warns once, loudly.
+ * The message names configuration surfaces only: never a key, file path or resolver error text.
+ */
+export declare function warnIfMemoryWhispererCredentialMissing(params: {
+    config: Pick<UnblockMemoryConfig["memoryWhisperer"], "enabled">;
+    decisionModel: Pick<UnblockMemoryConfig["decisionModel"], "enabled" | "endpoint" | "apiKey" | "apiKeyFile">;
+    resolve: () => Promise<string | undefined>;
+    warn: (message: string) => void;
+    hostProviders?: boolean;
+}): Promise<boolean>;
 export declare function registerMemoryWhisperer(api: Pick<OpenClawPluginApi, "config" | "on" | "logger">, runtime: MemoryWhispererRuntime, config: UnblockMemoryConfig["memoryWhisperer"], decisionModel: UnblockMemoryConfig["decisionModel"], diagnostics?: WhispererDiagnostics, recallLedger?: RecallLedgerSink, options?: MemoryWhispererOptions): WhispererPrompt | undefined;
 export {};

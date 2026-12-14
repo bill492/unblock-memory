@@ -1,4 +1,5 @@
 import type { ChatType, DecisionModelPluginConfig } from "./config.js";
+import { type HostDecisionCredential } from "./decision-client.js";
 import type { ExpectationChatType } from "./expectations-store.js";
 import { SKILLS_DEFAULTS } from "./steward-skills.js";
 declare const efforts: readonly ["off", "minimal", "low", "medium", "high", "xhigh"];
@@ -283,5 +284,5 @@ export type StewardConfig = {
 };
 export declare function resolveStewardConfig(value: unknown): StewardConfig;
 /** Bind the runner's resolveApiKey callback to its destination. Never inherit another origin's key. */
-export declare function resolveStewardCredential(config: StewardConfig, decision: DecisionModelPluginConfig): Promise<string | undefined>;
+export declare function resolveStewardCredential(config: StewardConfig, decision: DecisionModelPluginConfig, hostCredential?: HostDecisionCredential): Promise<string | undefined>;
 export {};

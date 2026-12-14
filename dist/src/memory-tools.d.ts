@@ -3,6 +3,7 @@ import { Type } from "typebox";
 import type { UnblockMemoryConfig } from "./config.js";
 import type { QmdMemoryRuntime } from "./qmd-runtime.js";
 import type { WhispererDiagnostics } from "./diagnostics.js";
+import { type DecisionCredentialSource } from "./decision-client.js";
 import type { RecallLedgerWriter } from "./recall-ledger.js";
 import type { MemoryReadResult } from "./contracts.js";
 import type { FallbackSearchTracker } from "./fallback-search.js";
@@ -24,7 +25,7 @@ export type RecallLedgerSink = {
     recipeHash?: string;
 };
 export type MemoryManager = NonNullable<Awaited<ReturnType<QmdMemoryRuntime["getMemorySearchManager"]>>["manager"]>;
-export declare function createSearchTool(runtime: QmdMemoryRuntime, ctx: OpenClawPluginToolContext, decisionModel: UnblockMemoryConfig["decisionModel"], retrieval: UnblockMemoryConfig["retrieval"], diagnostics: WhispererDiagnostics, recallLedger?: RecallLedgerSink, fallback?: FallbackSearchTracker, host?: "openclaw" | "ooda"): AnyAgentTool | null;
+export declare function createSearchTool(runtime: QmdMemoryRuntime, ctx: OpenClawPluginToolContext, decisionModel: UnblockMemoryConfig["decisionModel"], retrieval: UnblockMemoryConfig["retrieval"], diagnostics: WhispererDiagnostics, recallLedger?: RecallLedgerSink, fallback?: FallbackSearchTracker, host?: "openclaw" | "ooda", credential?: DecisionCredentialSource): AnyAgentTool | null;
 export declare function createGetTool(runtime: QmdMemoryRuntime, ctx: OpenClawPluginToolContext, recallLedger?: RecallLedgerSink, fallback?: FallbackSearchTracker, host?: "openclaw" | "ooda"): {
     name: string;
     label: string;

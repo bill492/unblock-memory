@@ -17,10 +17,10 @@ const claimParameters = Type.Object({
 const clusterParameters = Type.Object({ clusterId: Type.String({ pattern: "^[0-9a-f]{10}$" }) }, { additionalProperties: false });
 const noParameters = Type.Object({}, { additionalProperties: false });
 /** Bound initialization as well as inference, without cancelling shared managers. */
-export async function reviewRequestContext(runtime, active, decisionModel, signal) {
+export async function reviewRequestContext(runtime, active, decisionModel, signal, credential) {
     const deadline = AbortSignal.timeout(DEFAULTS.review.toolTimeoutMs);
     const combined = signal ? AbortSignal.any([signal, deadline]) : deadline;
-    const apiKey = await abortable(resolveDecisionCredential(decisionModel), combined);
+    const apiKey = await abortable(credential ? credential() : resolveDecisionCredential(decisionModel), combined);
     if (!apiKey)
         return { status: "unavailable", reason: "Decision model API key not configured" };
     const { manager } = await abortable(runtime.getMemorySearchManager(active), combined);
@@ -28,9 +28,9 @@ export async function reviewRequestContext(runtime, active, decisionModel, signa
         return { status: "unavailable", reason: "Memory manager unavailable" };
     return { status: "ready", manager, apiKey, endpoint: decisionModel.endpoint, model: decisionModel.model, signal: combined, timeoutMs: decisionModel.timeoutMs };
 }
-async function runReview(runtime, active, decisionModel, signal, review, unavailable) {
+async function runReview(runtime, active, decisionModel, signal, review, unavailable, credential) {
     try {
-        const context = await reviewRequestContext(runtime, active, decisionModel, signal);
+        const context = await reviewRequestContext(runtime, active, decisionModel, signal, credential);
         if (context.status !== "ready")
             return jsonResult(context);
         const { status: _status, manager, ...request } = context;
@@ -40,7 +40,7 @@ async function runReview(runtime, active, decisionModel, signal, review, unavail
         return jsonResult(unavailable);
     }
 }
-export function registerReviewTools(api, runtime, config, diagnostics, includeDiagnostics = true) {
+export function registerReviewTools(api, runtime, config, diagnostics, includeDiagnostics = true, credential = () => resolveDecisionCredential(config.decisionModel)) {
     if (includeDiagnostics)
         api.registerTool(ctx => {
             const active = getContext(ctx);
@@ -52,16 +52,16 @@ export function registerReviewTools(api, runtime, config, diagnostics, includeDi
                 parameters: noParameters,
                 async execute(_id, params) {
                     Value.Parse(noParameters, params);
-                    let credential = "disabled";
+                    let status = "disabled";
                     if (config.decisionModel.enabled) {
                         try {
-                            credential = await resolveDecisionCredential(config.decisionModel) ? "available" : "missing";
+                            status = await credential() ? "available" : "missing";
                         }
                         catch {
-                            credential = "unreadable";
+                            status = "unreadable";
                         }
                     }
-                    const result = { status: "ok", credential,
+                    const result = { status: "ok", credential: status,
                         enabled: { skill: config.skillWhisperer.enabled, memory: config.memoryWhisperer.enabled && config.decisionModel.enabled,
                             complementaryHints: config.memoryWhisperer.complementaryHints, qualityAudit: config.qualityAudit.enabled, evidenceReview: config.evidenceReview.enabled,
                             safety: config.safetyWhisperer.enabled, myTurn: config.myTurn.enabled && config.decisionModel.enabled },
@@ -89,7 +89,7 @@ export function registerReviewTools(api, runtime, config, diagnostics, includeDi
                 const parsed = Value.Parse(claimParameters, params);
                 if (!config.evidenceReview.enabled || !config.decisionModel.enabled)
                     return jsonResult({ status: "disabled" });
-                return runReview(runtime, active, config.decisionModel, signal, (manager, request) => manager.reviewClaim({ ...parsed, corpora: config.evidenceReview.corpora, ...request }), { status: "unavailable", needsReview: true, reason: "Claim review failed or was cancelled; no claim verified" });
+                return runReview(runtime, active, config.decisionModel, signal, (manager, request) => manager.reviewClaim({ ...parsed, corpora: config.evidenceReview.corpora, ...request }), { status: "unavailable", needsReview: true, reason: "Claim review failed or was cancelled; no claim verified" }, credential);
             },
         };
     }, { names: ["memory_review_claim"] });
@@ -105,7 +105,7 @@ export function registerReviewTools(api, runtime, config, diagnostics, includeDi
                 const parsed = Value.Parse(clusterParameters, params);
                 if (!config.qualityAudit.enabled || !config.decisionModel.enabled)
                     return jsonResult({ status: "disabled" });
-                return runReview(runtime, active, config.decisionModel, signal, (manager, request) => manager.reviewCluster({ ...parsed, corpora: config.qualityAudit.corpora, ...request }), { status: "unavailable", reason: "Cluster review failed or was cancelled; no cluster judgment made" });
+                return runReview(runtime, active, config.decisionModel, signal, (manager, request) => manager.reviewCluster({ ...parsed, corpora: config.qualityAudit.corpora, ...request }), { status: "unavailable", reason: "Cluster review failed or was cancelled; no cluster judgment made" }, credential);
             },
         };
     }, { names: ["memory_review_cluster"] });

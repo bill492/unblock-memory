@@ -1,5 +1,5 @@
 import type { ChatType, DecisionModelPluginConfig } from "./config.js";
-import { resolveDecisionCredential } from "./decision-client.js";
+import { resolveDecisionCredential, type HostDecisionCredential } from "./decision-client.js";
 import type { ExpectationChatType } from "./expectations-store.js";
 import { isAbsolute } from "node:path";
 import { DEFAULT_EMOTIONAL_SALIENCE_OPTIONS } from "./emotional-salience.js";
@@ -734,8 +734,9 @@ export function resolveStewardConfig(value: unknown): StewardConfig {
 }
 
 /** Bind the runner's resolveApiKey callback to its destination. Never inherit another origin's key. */
-export async function resolveStewardCredential(config: StewardConfig, decision: DecisionModelPluginConfig) {
+export async function resolveStewardCredential(config: StewardConfig, decision: DecisionModelPluginConfig,
+  hostCredential?: HostDecisionCredential) {
   if (config.apiKey !== undefined || config.apiKeyFile !== undefined) return resolveDecisionCredential(config);
   if (!config.enabled || new URL(config.endpoint).origin !== new URL(decision.endpoint).origin) return undefined;
-  return resolveDecisionCredential(decision);
+  return resolveDecisionCredential(decision, hostCredential);
 }
