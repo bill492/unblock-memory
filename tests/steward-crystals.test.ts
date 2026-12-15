@@ -63,7 +63,8 @@ function fixture(t: TestContext) {
     async fetchCluster({ clusterId, memberLimit = 50, offset = 0 }) {
       events.push(`fetch:${clusterId}:${offset}:${memberLimit}`);
       const total = clusters.find(cluster => cluster.id === clusterId)!.members;
-      const members = total.slice(offset, offset + memberLimit);
+      // Native analysis reads `0` as the whole cluster.
+      const members = total.slice(offset, memberLimit ? offset + memberLimit : undefined);
       const nextOffset = offset + members.length;
       return { status: "ok", ...state!, staleSince: null, analyzedAt: AT, members,
         page: { offset, returned: members.length, total: total.length, hasMore: nextOffset < total.length, nextOffset } };
@@ -194,7 +195,7 @@ test("audience filtering crosses pages without hiding a private tail or poisonin
   shared.members[1] = member("policy", { eventTimeSource: "qmd://knowledge/policy.md", sourcePaths: ["knowledge/policy.md"] });
   f.load([tail, alias, shared]);
   // A mixed-alias member is ineligible, but a private member does not disqualify unrelated public evidence.
-  const result = await f.run({ maxMembersPerCluster: 2 });
+  const result = await f.run({ maxMembersPerCluster: 2, readPageSize: 2 });
   assert.equal(result.skippedAudience, 1);
   assert.equal(result.created, 2);
   assert.ok(f.events.includes("fetch:private-tail:4:2"), "the rejected member does not change the next offset");
@@ -563,6 +564,25 @@ test("a finite member cap above one 50-row page gathers its representative sampl
   const sent = f.prompts[0]?.members ?? [];
   assert.equal(sent.length, 70, "70 representatives, not the first page's 50");
   assert.deepEqual(sent.map(m => m.text), big.members.slice(0, 70).map(m => m.text), "in native representative order");
+});
+
+test("cluster reads page by readPageSize, not maxMembersPerCluster, while ranking still caps evidence", async t => {
+  const f = fixture(t);
+  const big = { id: "big", members: Array.from({ length: 30 }, (_, index) => member(`big-${String(index).padStart(2, "0")}`)) };
+  f.load([big]);
+  const result = await f.run();
+  assert.equal(result.created, 1);
+  // Discovery plus the pre-synthesis recheck: one 50-row read each, not ceil(30 / 12) = 3 reads each.
+  assert.deepEqual(f.events.filter(event => event.startsWith("fetch:")), ["fetch:big:0:50", "fetch:big:0:50"]);
+  assert.deepEqual(f.prompts[0]?.members.map(m => m.text), big.members.slice(0, 12).map(m => m.text),
+    "maxMembersPerCluster = 12 still caps the ranked evidence");
+
+  const whole = fixture(t);
+  whole.load([big]);
+  assert.equal((await whole.run({ readPageSize: 0 })).created, 1);
+  assert.deepEqual(whole.events.filter(event => event.startsWith("fetch:")), ["fetch:big:0:0", "fetch:big:0:0"], "0 = one whole-cluster read");
+  assert.equal(whole.prompts[0]?.members.length, 12);
+  await assert.rejects(whole.run({ readPageSize: -1 }), /readPageSize must be an integer >= 0/u);
 });
 
 test("a corpus-membership change is not a free re-verification", async t => {

@@ -59,7 +59,7 @@ test("lists catalog metadata, effective chat types, inclusive activity dates, na
   assert.throws(() => listEventSessions({ ...access, since: iso(2), until: iso(1) }), /since must not/);
 });
 
-test("the same ACL and automation gate protect list, search and read, without a DM existence oracle", t => {
+test("the same ACL and automation gate protect list, search and read, without a DM existence oracle", async t => {
   const { db, access } = fixture(t);
   const cases = [
     { id: "shared" },
@@ -104,7 +104,7 @@ test("the same ACL and automation gate protect list, search and read, without a 
       visible: ["foreign"] },
   ]) {
     const sessions = ok(listEventSessions(view.opts));
-    const found = ok(searchEventTranscripts({ ...view.opts, query: "reconciliation" }));
+    const found = ok(await searchEventTranscripts({ ...view.opts, query: "reconciliation" }));
     assert.deepEqual(sessions.sessions.map(s => s.sessionId).sort(), view.visible.sort());
     assert.deepEqual(found.hits.map(s => s.sessionId).sort(), view.visible);
     assert.equal(sessions.total, view.visible.length);
@@ -118,15 +118,15 @@ test("the same ACL and automation gate protect list, search and read, without a 
       }
     }
   }
-  assert.deepEqual(ok(searchEventTranscripts({ ...access, sessionId: "dm", query: "reconciliation" })).hits, []);
-  assert.deepEqual(ok(searchEventTranscripts({ ...access, chatType: "direct", query: "reconciliation" })).hits, []);
+  assert.deepEqual(ok(await searchEventTranscripts({ ...access, sessionId: "dm", query: "reconciliation" })).hits, []);
+  assert.deepEqual(ok(await searchEventTranscripts({ ...access, chatType: "direct", query: "reconciliation" })).hits, []);
   insertEventSession(db, { id: "cron-agent", key: "agent:cron:slack:channel:ops:heartbeat:42" });
   db.exec("ALTER TABLE session_windows DROP COLUMN hook_external_content_source");
   assert.deepEqual(readSessionEvents({ ...access, sessionId: "hook-key" }), { status: "not_found" });
   assert.equal(ok(listEventSessions({ ...access, databaseAgentId: "main", agentId: "cron" })).total, 1);
 });
 
-test("own DM generations match a stable key or conversation ID, never blanks or another agent", t => {
+test("own DM generations match a stable key or conversation ID, never blanks or another agent", async t => {
   const { db, access } = fixture(t);
   const key = "agent:main:slack:direct:U1";
   for (const [id, sessionKey] of [
@@ -136,7 +136,7 @@ test("own DM generations match a stable key or conversation ID, never blanks or 
   db.exec("UPDATE session_windows SET primary_conversation_id='conversation-current' WHERE session_id IN ('renamed','different-agent')");
   const own = { ...access, callerSessionId: "current", callerSessionKey: key };
   assert.deepEqual(ok(listEventSessions(own)).sessions.map(s => s.sessionId).sort(), ["current", "renamed", "same-key"]);
-  assert.deepEqual(ok(searchEventTranscripts({ ...own, query: "receipt" })).hits.map(s => s.sessionId).sort(),
+  assert.deepEqual(ok(await searchEventTranscripts({ ...own, query: "receipt" })).hits.map(s => s.sessionId).sort(),
     ["current", "renamed", "same-key"]);
   assert.equal(ok(readSessionEvents({ ...own, sessionId: "renamed", toSeq: 0 })).events[0]?.seq, 0);
   assert.deepEqual(readSessionEvents({ ...own, sessionId: "different-agent" }), { status: "not_found" });
@@ -145,7 +145,7 @@ test("own DM generations match a stable key or conversation ID, never blanks or 
   assert.equal(ok(listEventSessions({ ...access, callerSessionKey: key })).total, 2);
 });
 
-test("FTS phrases, Boolean operators, prefixes, literal punctuation, filters, ordering and paging", t => {
+test("FTS phrases, Boolean operators, prefixes, literal punctuation, filters, ordering and paging", async t => {
   const { db, access } = fixture(t);
   insertEventSession(db, { id: "ops", rows: [
     message(1, "first", "deploy alpha ORD-1234 prc_v2 foo/bar.ts user@domain foo__bar _foo foo_ ++ 🚀", "user", baseTime + 10),
@@ -154,39 +154,39 @@ test("FTS phrases, Boolean operators, prefixes, literal punctuation, filters, or
     message(4, "decoy", "FORD-123 ORD 1234 prc unrelated v2 foo bar ts user domain +", "user", baseTime + 40),
   ] });
   insertEventSession(db, { id: "elsewhere", type: "group", rows: [message(1, "other", "deploy beta")] });
-  const ids = (params: Omit<Parameters<typeof searchEventTranscripts>[0], keyof typeof access>) =>
-    ok(searchEventTranscripts({ ...access, ...params })).hits.map(hit => hit.messageId);
-  const scan = ok(searchEventTranscripts({ ...access, query: '"deploy alpha" NOT quarantined' }, { diagnostics: true }));
+  const ids = async (params: Omit<Parameters<typeof searchEventTranscripts>[0], keyof typeof access>) =>
+    ok(await searchEventTranscripts({ ...access, ...params })).hits.map(hit => hit.messageId);
+  const scan = ok(await searchEventTranscripts({ ...access, query: '"deploy alpha" NOT quarantined' }, { diagnostics: true }));
   assert.deepEqual(scan.hits.map(h => h.messageId), ["strong", "first"]);
   assert.deepEqual([scan.diagnostics?.planKind, scan.diagnostics?.authorizedRawCount, scan.diagnostics?.visibleCount],
     ["active_scan", 5, 2]);
   assert.ok(scan.diagnostics!.decodeVerifyMs > 0);
-  assert.deepEqual(ids({ query: '"deploy alpha" AND quaran*' }), ["latest"]);
-  assert.deepEqual(ids({ query: 'quaran* OR "deploy beta"', sort: "oldest" }), ["other", "latest"]);
+  assert.deepEqual(await ids({ query: '"deploy alpha" AND quaran*' }), ["latest"]);
+  assert.deepEqual(await ids({ query: 'quaran* OR "deploy beta"', sort: "oldest" }), ["other", "latest"]);
   for (const query of ["ORD-1234", "ORD-12*", "prc_v2", "foo/bar.ts", "user@domain", "foo__bar", "_foo", "foo_", "++", "🚀", '"🚀"']) {
-    const result = ok(searchEventTranscripts({ ...access, query }));
+    const result = ok(await searchEventTranscripts({ ...access, query }));
     assert.equal(result.queryMode, "literal_fallback", query);
     assert.deepEqual(result.hits.map(hit => hit.messageId), ["first"], query);
   }
   for (const query of ["NEAR(foo bar, nope)", '"unterminated', "AND)", '"deploy" NOT']) {
-    assert.deepEqual(ids({ query }), [], query);
+    assert.deepEqual(await ids({ query }), [], query);
   }
-  assert.deepEqual(ids({ query: '"deploy alpha"', sessionId: "ops", sort: "newest" }), ["latest", "strong", "first"]);
-  assert.deepEqual(ids({ query: '"deploy alpha"', sessionId: "ops", sort: "oldest" }), ["first", "strong", "latest"]);
-  assert.deepEqual(ids({ query: "deploy", role: "assistant", channel: "slack", chatType: "channel",
+  assert.deepEqual(await ids({ query: '"deploy alpha"', sessionId: "ops", sort: "newest" }), ["latest", "strong", "first"]);
+  assert.deepEqual(await ids({ query: '"deploy alpha"', sessionId: "ops", sort: "oldest" }), ["first", "strong", "latest"]);
+  assert.deepEqual(await ids({ query: "deploy", role: "assistant", channel: "slack", chatType: "channel",
     since: iso(20), until: iso(20) }), ["strong"]);
-  assert.deepEqual(ids({ query: "deploy", role: "assistant", channel: "imessage" }), []);
-  const page = ok(searchEventTranscripts({ ...access, query: "deploy", sort: "newest", limit: 1, offset: 1 }));
+  assert.deepEqual(await ids({ query: "deploy", role: "assistant", channel: "imessage" }), []);
+  const page = ok(await searchEventTranscripts({ ...access, query: "deploy", sort: "newest", limit: 1, offset: 1 }));
   assert.deepEqual(page.hits.map(hit => hit.messageId), ["strong"]);
   assert.equal(page.queryMode, "fts5");
   assert.equal(page.totalMatched, 4);
   assert.equal(page.hasMore, true);
-  const tail = ok(searchEventTranscripts({ ...access, query: "deploy", sort: "newest", limit: 0, offset: 1 }));
+  const tail = ok(await searchEventTranscripts({ ...access, query: "deploy", sort: "newest", limit: 0, offset: 1 }));
   assert.equal(tail.hits.length, 3);
   assert.equal(tail.hasMore, false);
 });
 
-test("skip counts classify distinct accessible windows independently of message filters", t => {
+test("skip counts classify distinct accessible windows independently of message filters", async t => {
   const { db, access } = fixture(t);
   for (const id of ["visible", "cold", "dirty", "lag", "events-only", "active-only", "pending", "hidden", "hidden-cold", "other-channel"]) {
     insertEventSession(db, { id, dirty: ["dirty", "cold", "other-channel"].includes(id),
@@ -203,16 +203,16 @@ test("skip counts classify distinct accessible windows independently of message 
   const view = { ...access, query: "needle", channel: "slack",
     sessionVisible: ({ key }: { key: string }) => !key.includes(":hidden") };
   for (const filters of [{}, { role: "assistant" as const }, { since: iso(2) }]) {
-    const result = ok(searchEventTranscripts({ ...view, ...filters }, { diagnostics: true }));
+    const result = ok(await searchEventTranscripts({ ...view, ...filters }, { diagnostics: true }));
     assert.deepEqual(result.skipped, { cold: 1, stale: 5 });
     assert.deepEqual(result.hits.map(h => h.messageId), filters.role || filters.since ? [] : ["visible"]);
     assert.equal(result.diagnostics?.authorizedRawCount, filters.role ? 0 : 1);
     assert.equal(result.diagnostics?.visibleCount, result.totalMatched);
   }
-  assert.deepEqual(ok(searchEventTranscripts({ ...view, sessionId: "empty" })).skipped, { cold: 0, stale: 0 });
+  assert.deepEqual(ok(await searchEventTranscripts({ ...view, sessionId: "empty" })).skipped, { cold: 0, stale: 0 });
 });
 
-test("a Pearl-sized FTS miss only checks host visibility for exceptional sessions", t => {
+test("a Pearl-sized FTS miss only checks host visibility for exceptional sessions", async t => {
   const { db, access } = fixture(t);
   db.exec("BEGIN");
   for (let i = 0; i < 7770; i++) {
@@ -220,7 +220,7 @@ test("a Pearl-sized FTS miss only checks host visibility for exceptional session
   }
   db.exec("INSERT INTO session_transcript_cold_archives VALUES ('0','gen',1); COMMIT");
   const checked = new Set<string>();
-  const result = ok(searchEventTranscripts({ ...access, query: "absent",
+  const result = ok(await searchEventTranscripts({ ...access, query: "absent",
     sessionVisible: ({ key }) => { checked.add(key); return true; } }, { diagnostics: true }));
   assert.deepEqual(result.skipped, { cold: 1, stale: 1 });
   assert.deepEqual(result.hits, []);
@@ -232,7 +232,7 @@ test("a Pearl-sized FTS miss only checks host visibility for exceptional session
   t.diagnostic(`7,770 windows: skip=${d.skipCountMs.toFixed(2)} ms, match=${d.matchMs.toFixed(2)} ms`);
 });
 
-test("positive FTS and punctuated literals decode only FTS matches; v38 fallback scans skip tool blobs", t => {
+test("positive FTS and punctuated literals decode only FTS matches; v38 fallback scans skip tool blobs", async t => {
   const { db, access } = fixture(t);
   insertEventSession(db, { id: "match", rows: [{ ...message(0, "one", "relevant ORD-12 café"), compressed: true }] });
   insertEventSession(db, { id: "unrelated", rows: [
@@ -243,17 +243,17 @@ test("positive FTS and punctuated literals decode only FTS matches; v38 fallback
   const decode = t.mock.method(zlib, "zstdDecompressSync");
   syncBuiltinESMExports();
   try {
-    assert.deepEqual(ok(searchEventTranscripts({ ...access, query: "absent" })).hits, []);
+    assert.deepEqual(ok(await searchEventTranscripts({ ...access, query: "absent" })).hits, []);
     assert.equal(decode.mock.callCount(), 0);
-    assert.deepEqual(ok(searchEventTranscripts({ ...access, query: "relevant" })).hits.map(h => h.messageId), ["one"]);
+    assert.deepEqual(ok(await searchEventTranscripts({ ...access, query: "relevant" })).hits.map(h => h.messageId), ["one"]);
     assert.equal(decode.mock.callCount(), 1);
     decode.mock.resetCalls();
-    assert.deepEqual(ok(searchEventTranscripts({ ...access, query: "cafe" })).hits.map(h => h.messageId), ["one"]);
+    assert.deepEqual(ok(await searchEventTranscripts({ ...access, query: "cafe" })).hits.map(h => h.messageId), ["one"]);
     assert.equal(decode.mock.callCount(), 1, "ASCII fast path still folds diacritics on non-ASCII messages");
     decode.mock.resetCalls();
-    assert.deepEqual(ok(searchEventTranscripts({ ...access, sessionId: "unrelated", query: "ORD-12" })).hits, []);
+    assert.deepEqual(ok(await searchEventTranscripts({ ...access, sessionId: "unrelated", query: "ORD-12" })).hits, []);
     assert.equal(decode.mock.callCount(), 0, "punctuated literals prefilter through FTS before decoding");
-    assert.deepEqual(ok(searchEventTranscripts({ ...access, sessionId: "unrelated", query: "++" })).hits, []);
+    assert.deepEqual(ok(await searchEventTranscripts({ ...access, sessionId: "unrelated", query: "++" })).hits, []);
     assert.equal(decode.mock.callCount(), 1, "only the corrupt user message is considered during a tokenless fallback scan");
   } finally {
     decode.mock.restore();
@@ -261,25 +261,25 @@ test("positive FTS and punctuated literals decode only FTS matches; v38 fallback
   }
 });
 
-test("hidden DMs do not change relevance, and clipping never exposes a secret fragment", t => {
+test("hidden DMs do not change relevance, and clipping never exposes a secret fragment", async t => {
   const { db, access } = fixture(t);
   insertEventSession(db, { id: "ops", display: "Bearer display-secret", key: "agent:main:slack:channel:token=metadata-secret", rows: [
     message(1, "first", "deploy api_key=example-private " + "context ".repeat(120)),
     message(2, "second", "deploy deploy"),
   ] });
   const query = { ...access, query: "deploy", maxExcerptChars: 18 };
-  const before = ok(searchEventTranscripts(query));
+  const before = ok(await searchEventTranscripts(query));
   assert.equal(before.hits[1]?.snippet, "deploy api_key=[re");
   assert.equal(before.hits[1]?.displayName, "[redacted]");
   for (const nameContains of ["display-secret", "metadata-secret"]) {
     assert.equal(ok(listEventSessions({ ...access, nameContains })).total, 0);
   }
-  assert.ok(ok(searchEventTranscripts({ ...query, maxExcerptChars: 0 })).hits[1]!.snippet.endsWith("context "));
+  assert.ok(ok(await searchEventTranscripts({ ...query, maxExcerptChars: 0 })).hits[1]!.snippet.endsWith("context "));
   insertEventSession(db, { id: "secret", type: "direct", rows: [message(1, "private", "deploy ".repeat(5000))] });
-  assert.deepEqual(searchEventTranscripts(query), before);
+  assert.deepEqual(await searchEventTranscripts(query), before);
 });
 
-test("long message snippets center around the first unredacted match without leaking secret offsets", t => {
+test("long message snippets center around the first unredacted match without leaking secret offsets", async t => {
   const { db, access } = fixture(t);
   const lead = "intro " + "Bearer super-long-token-value-1234567890 " + "padding ".repeat(180);
   const tail = " trailing ".repeat(80);
@@ -288,29 +288,29 @@ test("long message snippets center around the first unredacted match without lea
     message(2, "lit-deep", lead + "migrated to prc_v2 schema" + tail),
     message(3, "redacted-only", "start-prefix " + "padding ".repeat(180) + "password=hiddenneedlevalue" + tail),
   ] });
-  const ftsHit = ok(searchEventTranscripts({ ...access, query: "quaran*", maxExcerptChars: 80 })).hits[0]!;
+  const ftsHit = ok(await searchEventTranscripts({ ...access, query: "quaran*", maxExcerptChars: 80 })).hits[0]!;
   assert.equal(ftsHit.messageId, "fts-deep");
   assert.ok(ftsHit.snippet.includes("quarantined milestone"), ftsHit.snippet);
   assert.ok(ftsHit.snippet.length <= 80);
   assert.ok(!ftsHit.snippet.includes("super-long-token"));
 
-  const litHit = ok(searchEventTranscripts({ ...access, query: "PRC_V2", maxExcerptChars: 60 })).hits[0]!;
+  const litHit = ok(await searchEventTranscripts({ ...access, query: "PRC_V2", maxExcerptChars: 60 })).hits[0]!;
   assert.equal(litHit.messageId, "lit-deep");
   assert.ok(litHit.snippet.includes("prc_v2"), litHit.snippet);
   assert.ok(litHit.snippet.length <= 60);
 
   for (const query of ["hiddenneedlevalue", '"password h"*', "password AND hidden*", '"password=hiddenneedlevalue"']) {
-    const redactedHit = ok(searchEventTranscripts({ ...access, query, limit: 1, maxExcerptChars: 40 }));
+    const redactedHit = ok(await searchEventTranscripts({ ...access, query, limit: 1, maxExcerptChars: 40 }));
     assert.deepEqual([redactedHit.hits, redactedHit.totalMatched, redactedHit.hasMore], [[], 0, false], query);
   }
 });
 
-test("older databases without FTS return unavailable without disabling reads or writing to disk", t => {
+test("older databases without FTS return unavailable without disabling reads or writing to disk", async t => {
   const { db, access } = fixture(t);
   insertEventSession(db, { id: "thread", rows: [message(1, "a", "hello")] });
   db.exec("DROP TABLE session_transcript_fts; DROP TABLE transcript_event_identities");
   const before = readFileSync(access.databasePath);
-  assert.deepEqual(searchEventTranscripts({ ...access, query: "hello" }),
+  assert.deepEqual(await searchEventTranscripts({ ...access, query: "hello" }),
     { status: "unavailable", reason: "session_transcript_fts_unavailable" });
   assert.equal(ok(readSessionEvents({ ...access, sessionId: "thread", aroundMessageId: "a" })).events[0]?.text, "hello");
   assert.deepEqual(readFileSync(access.databasePath), before);
@@ -324,7 +324,7 @@ test("older databases without FTS return unavailable without disabling reads or 
   assert.deepEqual(listEventSessions(access), { status: "unavailable", reason: "schema_unsupported" });
 });
 
-test("reads the active branch in host order by durable sequence or compressed message ID", t => {
+test("reads the active branch in host order by durable sequence or compressed message ID", async t => {
   const { db, access } = fixture(t);
   insertEventSession(db, { id: "thread", rows: [
     { seq: 1, id: "start", message: user("question") },
@@ -345,7 +345,7 @@ test("reads the active branch in host order by durable sequence or compressed me
   assert.deepEqual(plain.range, { fromSeq: 6, toSeq: 8 });
   assert.equal(plain.totalActiveEvents, 5);
   assert.deepEqual(plain.activeRange, { fromPosition: 1, toPosition: 3 });
-  const hit = ok(searchEventTranscripts({ ...access, query: "answer" })).hits[0]!;
+  const hit = ok(await searchEventTranscripts({ ...access, query: "answer" })).hits[0]!;
   assert.ok(hit.messageId);
   const anchored = ok(readSessionEvents({ ...read, aroundMessageId: hit.messageId, radius: 1, includeTools: true }));
   assert.deepEqual(anchored.events.map(e => [e.seq, e.text]), [[8, "[redacted] found"], [6, "visible answer"], [9, "ack"]]);
@@ -392,7 +392,7 @@ test("latest, unlimited and capped reads skip out-of-window blobs; cold, stale a
   assert.equal(ok(listEventSessions(access)).sessions[0]?.isCold, true);
 });
 
-test("search and read share whitespace-preserving visible text across active projections", t => {
+test("search and read share whitespace-preserving visible text across active projections", async t => {
   const { db, access } = fixture(t);
   const visible = "  release note \n  line two  \n\tline three ";
   insertEventSession(db, { id: "active", rows: [
@@ -419,24 +419,24 @@ test("search and read share whitespace-preserving visible text across active pro
     + "UPDATE session_transcript_active_events SET context_eligible=NULL WHERE session_id='pending-context';");
   for (const schema of ["mapped", "legacy"]) {
     if (schema === "legacy") db.exec("DROP TABLE session_transcript_fts_rows");
-    const results = ok(searchEventTranscripts({ ...access, query: "release", limit: 0, maxExcerptChars: 0 }));
+    const results = ok(await searchEventTranscripts({ ...access, query: "release", limit: 0, maxExcerptChars: 0 }));
     assert.deepEqual(results.hits.map(h => h.messageId).sort(), ["control", "display", "plain"]);
     assert.equal(results.totalMatched, 3);
     assert.deepEqual(results.skipped, { cold: 1, stale: 3 });
     assert.deepEqual(new Set(results.hits.map(h => h.score)).size, 1);
     assert.ok(results.hits.every(h => h.snippet === visible));
     for (const query of ["draft-only", "analysis-only", "cleared-only", "rewound-only"]) {
-      assert.equal(ok(searchEventTranscripts({ ...access, query })).totalMatched, 0);
+      assert.equal(ok(await searchEventTranscripts({ ...access, query })).totalMatched, 0);
     }
-    assert.equal(ok(searchEventTranscripts({ ...access, query: "release NOT draft" })).totalMatched, 3);
-    assert.deepEqual(ok(searchEventTranscripts({ ...access, query: "public", sort: "oldest", maxExcerptChars: 0 }))
+    assert.equal(ok(await searchEventTranscripts({ ...access, query: "release NOT draft" })).totalMatched, 3);
+    assert.deepEqual(ok(await searchEventTranscripts({ ...access, query: "public", sort: "oldest", maxExcerptChars: 0 }))
       .hits.map(h => h.snippet), ["   public result  ", "\tpublic fallback\n "]);
   }
   assert.deepEqual(ok(readSessionEvents({ ...access, sessionId: "active", fromSeq: 0 })).events.map(e => e.text),
     [visible, visible, visible, "   public result  ", "\tpublic fallback\n "]);
 });
 
-test("restored timestamp strings and UTC date-only ends filter and order by the same time read returns", t => {
+test("restored timestamp strings and UTC date-only ends filter and order by the same time read returns", async t => {
   const { db, access } = fixture(t);
   const noon = 12 * 60 * 60 * 1000;
   const eod = 86_399_999;
@@ -447,11 +447,11 @@ test("restored timestamp strings and UTC date-only ends filter and order by the 
     { seq: 3, id: "tomorrow", timestamp: null, at: baseTime + 6, message: { ...user("receipt"), timestamp: iso(eod + 1) } },
   ] });
   const query = { ...access, query: "receipt", since: "2026-10-13", until: "2026-10-13" };
-  const hits = (sort: "oldest" | "newest", until?: string) =>
-    ok(searchEventTranscripts({ ...query, sort, until: until ?? query.until })).hits.map(h => [h.messageId, h.timestamp]);
-  assert.deepEqual(hits("oldest"), [["start", baseTime], ["noon", baseTime + noon], ["end", baseTime + eod]]);
-  assert.deepEqual(hits("newest", iso(noon)), [["noon", baseTime + noon], ["start", baseTime]]);
-  assert.deepEqual(ok(searchEventTranscripts({ ...query, query: "ORD-12", sort: "oldest" })).hits.map(h => [h.messageId, h.timestamp]),
+  const hits = async (sort: "oldest" | "newest", until?: string) =>
+    ok(await searchEventTranscripts({ ...query, sort, until: until ?? query.until })).hits.map(h => [h.messageId, h.timestamp]);
+  assert.deepEqual(await hits("oldest"), [["start", baseTime], ["noon", baseTime + noon], ["end", baseTime + eod]]);
+  assert.deepEqual(await hits("newest", iso(noon)), [["noon", baseTime + noon], ["start", baseTime]]);
+  assert.deepEqual(ok(await searchEventTranscripts({ ...query, query: "ORD-12", sort: "oldest" })).hits.map(h => [h.messageId, h.timestamp]),
     [["start", baseTime], ["end", baseTime + eod]]);
   assert.equal(ok(listEventSessions({ ...access, until: "2026-10-13" })).total, 1);
   assert.equal(ok(listEventSessions({ ...access, until: iso(noon) })).total, 0);
@@ -497,7 +497,7 @@ test("latest counts visible payloads past a trailing tool burst", t => {
   assert.deepEqual(ok(readSessionEvents(read)).events.map(e => e.messageId), ["start"]);
 });
 
-test("inline, JSON and structured HTTP headers are redacted before read budgets and search scoring", t => {
+test("inline, JSON and structured HTTP headers are redacted before read budgets and search scoring", async t => {
   const { db, access } = fixture(t);
   const headers = "Authorization: Digest digest-secret\r\nCookie: a=cookie-secret; b=also-secret\n"
     + "Set-Cookie: c=cooking-secret\nProxy-Authorization: Basic proxy-secret extra-secret";
@@ -531,9 +531,59 @@ test("inline, JSON and structured HTTP headers are redacted before read budgets 
     "duplicate-secret"]) {
     assert.ok(!JSON.stringify(withTools).includes(secret), secret);
     for (const query of [secret, '"' + secret + '"']) {
-      assert.equal(ok(searchEventTranscripts({ ...access, query })).totalMatched, 0, query);
+      assert.equal(ok(await searchEventTranscripts({ ...access, query })).totalMatched, 0, query);
     }
   }
-  const snippets = ok(searchEventTranscripts({ ...access, query: "Cookie", maxExcerptChars: 21 })).hits;
+  const snippets = ok(await searchEventTranscripts({ ...access, query: "Cookie", maxExcerptChars: 21 })).hits;
   assert.ok(snippets.length > 0 && snippets.every(h => !h.snippet.includes("secret")));
+});
+
+test("batched scratch FTS matches exactly like one document at a time, including diacritics, highlights and order", async t => {
+  const { db, access } = fixture(t);
+  const texts = ["Café crème at noon", "cafe CAFE café", "crème brûlée recipe", "plain deploy note", "Ça va, café?",
+    "naïve résumé café", "brulee without accents", "nothing relevant", "café " + "filler ".repeat(40) + "creme", "🚀 café launch"];
+  insertEventSession(db, { id: "menu", rows: texts.map((text, index) =>
+    message(index + 1, `m${index}`, text, index % 2 ? "assistant" : "user", baseTime + (index % 3) * 10)) });
+  insertEventSession(db, { id: "other", type: "group", rows: texts.slice(0, 5).map((text, index) =>
+    message(index + 1, `o${index}`, text.toUpperCase(), "user", baseTime + index)) });
+  for (const query of ["cafe", '"creme brulee" OR cafe*', "cafe NOT launch", "brulee AND recipe", "naive"]) {
+    const run = async (matchBatchRows: number) =>
+      ok(await searchEventTranscripts({ ...access, query, limit: 0, maxExcerptChars: 24 }, { matchBatchRows }));
+    const single = await run(1);
+    assert.ok(single.totalMatched > 0, query);
+    for (const matchBatchRows of [2, 3, 64, 0]) assert.deepEqual(await run(matchBatchRows), single, `${query} @ ${matchBatchRows}`);
+  }
+  const folded = ok(await searchEventTranscripts({ ...access, query: '"creme brulee"', maxExcerptChars: 0 }, { matchBatchRows: 64 }));
+  assert.deepEqual(folded.hits.map(hit => [hit.messageId, hit.snippet]), [["m2", "crème brûlée recipe"], ["o2", "CRÈME BRÛLÉE RECIPE"]]);
+});
+
+test("cooperative yielding lets timers run and aborts a scan mid-way on the same snapshot", async t => {
+  const { db, access } = fixture(t);
+  insertEventSession(db, { id: "long", rows: Array.from({ length: 12 }, (_, index) => message(index + 1, `r${index}`, `release ${index}`)) });
+  const query = { ...access, query: "release", limit: 0 };
+  const timerFiredDuring = async (yieldEveryRows: number) => {
+    let fired = false;
+    setTimeout(() => { fired = true; }, 0);
+    for (const until = performance.now() + 5; performance.now() < until;) { /* make the timer due */ }
+    const result = ok(await searchEventTranscripts(query, { yieldEveryRows }));
+    assert.equal(result.totalMatched, 12);
+    const during = fired;
+    await new Promise(resolve => setTimeout(resolve, 1));
+    return during;
+  };
+  assert.equal(await timerFiredDuring(0), false, "without yielding the scan holds the event loop");
+  assert.equal(await timerFiredDuring(1), true, "a due timer runs while the scan yields");
+
+  const aborted = new AbortController();
+  aborted.abort();
+  await assert.rejects(searchEventTranscripts({ ...query, signal: aborted.signal }), { name: "AbortError" });
+  const controller = new AbortController();
+  setImmediate(() => controller.abort());
+  await assert.rejects(searchEventTranscripts({ ...query, signal: controller.signal }, { yieldEveryRows: 2 }), { name: "AbortError" });
+  const late = new AbortController();
+  setImmediate(() => late.abort());
+  assert.equal(ok(await searchEventTranscripts({ ...query, signal: late.signal }, { yieldEveryRows: 0 })).totalMatched, 12,
+    "an abort that arrives after an unyielding scan finishes cannot cancel it");
+  // The cancelled scan released its connection and snapshot.
+  assert.equal(ok(await searchEventTranscripts(query)).totalMatched, 12);
 });

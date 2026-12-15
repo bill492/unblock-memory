@@ -230,6 +230,9 @@ export function ensureMemoryAnalysisSchema(db: AnalysisDatabase): void {
       FOREIGN KEY (run_id) REFERENCES memory_analysis_runs(id) ON DELETE CASCADE
     );
 
+    CREATE INDEX IF NOT EXISTS idx_memory_analysis_dup_canonical
+      ON memory_analysis_duplicate_occurrences(run_id, canonical_hash, canonical_seq);
+
     CREATE VIEW IF NOT EXISTS memory_analysis_available_memberships AS
     SELECT
       m.run_id, m.hash, m.seq, m.cluster_id, m.probability, m.outlier_score,

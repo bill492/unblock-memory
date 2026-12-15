@@ -1528,3 +1528,172 @@ test("undatable non-conversation SDK events are filtered instead of wedging the 
   await assert.rejects(page([{ entryId: "undated", message: { role: "user", content: "Visible but undated" } }]),
     /no source date/);
 });
+
+test("validatorConcurrency defaults serial, accepts zero (unlimited) and reaches the validator", async t => {
+  assert.equal(config().extraction.validatorConcurrency, DEFAULTS.extraction.validatorConcurrency);
+  assert.equal(config().extraction.validatorConcurrency, 1);
+  assert.equal(config({ extraction: { enabled: true, chatTypes: ["channel"], validatorConcurrency: 0 } }).extraction.validatorConcurrency, 0);
+  for (const value of [-1, 1.5, "2", null]) {
+    assert.throws(() => config({ extraction: { enabled: true, chatTypes: ["channel"], validatorConcurrency: value } }), /validatorConcurrency/);
+  }
+  const f = await fixture(t);
+  const seen: (number | undefined)[] = [];
+  await runExtraction({ config: config({ extraction: { enabled: true, chatTypes: ["channel"], intervalMinutes: 0, validatorConcurrency: 3 } }),
+    storePath: f.storePath, agentId: "main", agentName: "Bill", sessions: () => [session], since: 0, signal: signal(),
+    readPage: async () => page("c1"), extract: async () => [proposal],
+    validate: async params => { seen.push(params.concurrency); return acceptAll(params); } });
+  assert.deepEqual(seen, [3]);
+});
+
+const packFixture = (count: number) => {
+  const source = Array.from({ length: count }, (_, i) => ({ ...messages[0]!, id: `m${i}`, timestamp: 1000 + i, text: `Fact number ${i}.` }));
+  const proposals = source.map((m): MemoryProposal => ({ text: `Bek: ${m.text}`, replaces: null, evidence: [{ messageId: m.id, quote: m.text }] }));
+  return { source, proposals, newIds: source.map(m => m.id) };
+};
+const packFacts = (init: RequestInit) => (JSON.parse(String(init.body)).state[0].proposals as { text: string }[])
+  .map(p => Number(/Fact number (\d+)/u.exec(p.text)![1]));
+
+test("validatorConcurrency judges packs concurrently and preserves exact output order", async t => {
+  const { source, proposals, newIds } = packFixture(11); // validatorBatchSize 4 -> 3 packs
+  for (const concurrency of [1, 2, 0]) {
+    let inFlight = 0, peak = 0;
+    const fetch = t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+      const facts = packFacts(init);
+      inFlight++; peak = Math.max(peak, inFlight);
+      // Earlier packs finish last, so completion order is the reverse of dispatch order.
+      await new Promise(resolve => setTimeout(resolve, 30 - facts[0]! * 2));
+      inFlight--;
+      return Response.json({ answers: Object.fromEntries(facts.flatMap((fact, i) => [
+        [`support_${i}`, { type: "choice", choice: "supported", confidence: 0.99, probabilities: { supported: 0.99, contradicted: 0, unsupported: 0.01 } }],
+        [`retain_${i}`, { type: "noul", noul: fact % 3 === 0 ? 0.1 : 0.99 }],
+      ])) });
+    });
+    const judgments = await validateExtractedMemories({ proposals, messages: source, newIds, apiKey: "test", signal: signal(),
+      thresholds, concurrency });
+    assert.equal(fetch.mock.callCount(), 3);
+    assert.equal(peak, concurrency === 1 ? 1 : concurrency === 2 ? 2 : 3, `concurrency ${concurrency}`);
+    assert.deepEqual(judgments.map(j => j.accepted), proposals.map((_, i) => i % 3 !== 0));
+    assert.deepEqual(judgments.map(j => j.reason === "judged" ? j.scores.useful : undefined), proposals.map((_, i) => i % 3 === 0 ? 0.1 : 0.99));
+    fetch.mock.restore();
+  }
+});
+
+test("validatorConcurrency aborts in-flight sibling packs and stops dispatch on the first pack failure", async t => {
+  const { source, proposals, newIds } = packFixture(16); // 4 packs
+  const aborted: number[] = [];
+  const dispatched: number[] = [];
+  const fetch = t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+    const first = packFacts(init)[0]!;
+    dispatched.push(first);
+    if (first === 0) {
+      await new Promise(resolve => setTimeout(resolve, 10));
+      return new Response("boom", { status: 500 });
+    }
+    return new Promise<Response>((_resolve, reject) => {
+      const onAbort = () => { aborted.push(first); reject(init.signal!.reason); };
+      if (init.signal!.aborted) onAbort(); else init.signal!.addEventListener("abort", onAbort, { once: true });
+    });
+  });
+  const caller = new AbortController();
+  await assert.rejects(validateExtractedMemories({ proposals, messages: source, newIds, apiKey: "test", signal: caller.signal,
+    thresholds, concurrency: 3 }), /HTTP 500/u);
+  assert.equal(fetch.mock.callCount(), 3, "the fourth pack is never dispatched");
+  assert.deepEqual(dispatched, [0, 4, 8]);
+  assert.deepEqual(aborted.sort((a, b) => a - b), [4, 8], "in-flight siblings are cancelled");
+  assert.equal(caller.signal.aborted, false, "the caller's signal is never aborted by a local failure");
+
+  // A caller abort still propagates as the caller's reason.
+  fetch.mock.mockImplementation(async (_url: string, init: RequestInit) => new Promise<Response>((_resolve, reject) =>
+    init.signal!.addEventListener("abort", () => reject(init.signal!.reason), { once: true })));
+  const cancelled = new AbortController();
+  const pending = validateExtractedMemories({ proposals, messages: source, newIds, apiKey: "test", signal: cancelled.signal,
+    thresholds, concurrency: 0 });
+  setTimeout(() => cancelled.abort(new Error("caller cancelled")), 5);
+  await assert.rejects(pending, /caller cancelled/u);
+});
+
+test("an unchanged complete session skips the checkpoint write; policy, backfill, metadata and anchor rewrites still write", async t => {
+  const f = await fixture(t);
+  let meta: ExtractionSession = { ...session, sourceRevision: "r1" };
+  let rewritten = false, extractions = 0;
+  const base = { config: config(), storePath: f.storePath, agentId: "main", agentName: "Bill", signal: signal(), since: 1000 as number | undefined,
+    sessions: () => [meta], validate: acceptAll,
+    readPage: async (_id: string, _name: string, _s: ExtractionSession, cursor: string | null): Promise<ExtractionPage> => {
+      if (rewritten && cursor?.startsWith("g1:")) return { kind: "reset", cursor: "g2:0" };
+      if (cursor === "g1:1" || cursor === "g2:1") return page(cursor, []);
+      return page(rewritten ? "g2:1" : "g1:1");
+    },
+    extract: async () => { extractions++; return [proposal]; } };
+  const first = await runExtraction(base);
+  assert.equal(first.status === "completed" && first.accepted, 1);
+  const checkpoints = t.mock.method(ExtractionStore.prototype, "checkpoint");
+  const renews = t.mock.method(ExtractionStore.prototype, "renew");
+  const observer = new DatabaseSync(f.storePath);
+  t.after(() => observer.close());
+  const row = () => observer.prepare("SELECT metadata,cursor,extract_since,complete_revision,policy_fingerprint,updated_at,source_fences FROM extraction_sessions WHERE session_id='s1'").get();
+  const run = async (extra: Partial<typeof base> = {}) => {
+    checkpoints.mock.resetCalls(); renews.mock.resetCalls();
+    const result = await runExtraction({ ...base, ...extra });
+    assert.equal(result.status, "completed");
+    return result as Extract<typeof result, { status: "completed" }>;
+  };
+
+  const before = row();
+  for (const since of [1000, 2000, undefined]) {
+    const result = await run({ since });
+    assert.equal(result.unchanged, 1);
+    assert.equal(checkpoints.mock.callCount(), 0, `since ${since}: no BEGIN IMMEDIATE checkpoint`);
+    assert.equal(renews.mock.callCount(), 0, `since ${since}: no lease-renew write`);
+  }
+  assert.deepEqual(row(), before, "an unchanged session row is untouched");
+  assert.equal(extractions, 1);
+
+  meta = { ...meta, startedAt: 2 };
+  assert.equal((await run()).unchanged, 1);
+  assert.equal(checkpoints.mock.callCount(), 1, "a metadata change still writes");
+  assert.equal(JSON.parse(String(row()!.metadata)).startedAt, 2);
+  await run();
+  assert.equal(checkpoints.mock.callCount(), 0);
+
+  await run({ since: 0 });
+  assert.equal(checkpoints.mock.callCount(), 1, "a broader backfill is never skipped");
+  assert.equal(extractions, 2);
+  assert.equal(Number(row()!.extract_since), 0);
+  await run({ since: 0 });
+  assert.equal(checkpoints.mock.callCount(), 0);
+
+  const policy = config({ extraction: { enabled: true, chatTypes: ["channel"], intervalMinutes: 0, minSupport: 0.8 } });
+  await run({ config: policy });
+  assert.equal(checkpoints.mock.callCount(), 1, "a policy change still replays");
+  assert.equal(extractions, 3);
+  await run({ config: policy });
+  assert.equal(checkpoints.mock.callCount(), 0);
+
+  // Anchors are verified before the precheck: a rewritten retained fence withdraws facts even when the
+  // session's source revision did not move, so the precheck never certifies a stale completion.
+  observer.prepare("UPDATE extraction_sessions SET source_fences='[\"g1:0\",\"g1:1\"]' WHERE session_id='s1'").run();
+  rewritten = true;
+  await run({ config: policy });
+  assert.equal(checkpoints.mock.callCount(), 1, "an anchor rewrite resets and rescans");
+  assert.equal(extractions, 4);
+  assert.equal(row()!.cursor, "g2:1");
+  assert.equal(observer.prepare("SELECT status FROM extracted_memories WHERE text=? ORDER BY created_at").get(proposal.text)?.status, "withdrawn");
+  // A moved source revision is never skipped.
+  meta = { ...meta, sourceRevision: "r2" };
+  await run({ config: policy });
+  assert.equal(checkpoints.mock.callCount(), 1, "a new source revision still checkpoints");
+
+  const store = new ExtractionStore(f.storePath);
+  try {
+    const completeRevision = String(row()!.complete_revision);
+    const fp = String(row()!.policy_fingerprint);
+    const owner = store.claim(false, 0)!;
+    const version = () => Number(observer.prepare("PRAGMA data_version").get()!.data_version);
+    const v = version();
+    assert.equal(store.isUnchangedSession(meta, owner, completeRevision, fp), true);
+    assert.equal(version(), v, "the precheck itself never writes");
+    assert.equal(store.isUnchangedSession(meta, "someone-else", completeRevision, fp), false, "a lost lease falls through to checkpoint()");
+    assert.equal(store.isUnchangedSession({ ...meta, sessionId: "missing" }, owner, completeRevision, fp), false);
+    store.release(owner);
+  } finally { store.close(); }
+});

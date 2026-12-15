@@ -2,6 +2,7 @@ import { DEFAULTS } from "./defaults.js";
 import { createHash } from "node:crypto";
 import { readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
+import { setTimeout as delay } from "node:timers/promises";
 import { basename, dirname, relative, resolve, sep } from "node:path";
 import { EXTRACTED_COLLECTION, EXTRACTED_PREFIX, clearExtractedPublication, extractedKeys, extractedRecords, extractedPath, extractedHit, extractedUri, loadQmdEmbedding, prepareExtractedPublication } from "./extraction-index.js";
 import { extractedRevisionGenerationKey, readExtractedRevision } from "./extraction-store.js";
@@ -22,7 +23,7 @@ import { reviewIndexedClaim } from "./evidence-review.js";
 import { reviewClusterIngestion } from "./cluster-review.js";
 import { abortable } from "./abortable.js";
 import { RetrievalTelemetry } from "./retrieval-telemetry.js";
-import { discoverLaneCandidates, scanQueryVector } from "./memory-candidates.js";
+import { discoverLaneCandidates, scanQueryVector, startQueryEmbedding, validateLaneQuery } from "./memory-candidates.js";
 import { closeVectorReadWorker } from "./vector-read-worker.js";
 import { expandSessionSearchHit, indexPassageLines, renderMemoryPassage } from "./memory-passage.js";
 import { indexMeetingPassages } from "./loggie-projection.js";
@@ -42,6 +43,9 @@ const DEFAULT_WATCH_RETRIES = DEFAULTS.manager.watchRetries;
 const DEFAULT_MAX_DUPLICATE_GROUPS = DEFAULTS.manager.maxDuplicateGroups;
 const MANAGER_CLOSED_ERROR = "QmdMemoryManager is closed";
 const SKILL_EMBED_RETRY_MS = 60_000;
+/** Short, bounded retries for a `#sync` purge whose WAL checkpoint a concurrent reader briefly held. */
+const WAL_BUSY_PURGE_RETRY_MS = [50, 100];
+const walCheckpointBusy = (error) => error instanceof Error && error.message.includes("(wal_checkpoint_busy)");
 async function embedNative(store, options) {
     const { generateEmbeddings } = await loadQmdEmbedding();
     return generateEmbeddings(store.internal, options);
@@ -1033,20 +1037,21 @@ export class QmdMemoryManager {
             ? { [FLEET_COMMONS_COLLECTION]: this.#currentFleet().map(fleetCommonsPath) } : undefined;
         return extracted || fleet ? { ...allowed, ...extracted, ...fleet } : allowed;
     }
-    async #updateAndPurge(store, collections, force) {
+    /**
+     * Applies the file-corpus update, owing its purge durably before the mutation. Returns the removed-document count the
+     * caller must purge with {@link #purgeRemoved} once it leaves the operation chain.
+     */
+    async #updateOwingPurge(store, phases, collections, force) {
         // Sessions and extracted facts are QMD projected collections: `update()` never globs them.
         const analysisStore = store;
-        let changedDocuments = 0;
-        let removedDocuments = 0;
-        const phases = { updateMs: 0, purgeMs: 0, embedMs: 0 };
         const updateStart = performance.now();
         try {
             const update = await updateOwingPurge(this.#cleanupRemovedDocuments ? analysisStore.internal?.db : undefined, () => store.update({ collections: [...(collections ?? this.#indexCollections)] }));
-            changedDocuments = update.updated + update.removed;
-            removedDocuments = update.removed;
+            const changedDocuments = update.updated + update.removed;
             if ((update.indexed + changedDocuments > 0 || update.needsEmbedding > 0 || force) && analysisStore.internal) {
                 this.#markAnalysisStale(analysisStore.internal.db);
             }
+            return update.removed;
         }
         catch (error) {
             // QMD may commit earlier collections before a later collection fails.
@@ -1055,15 +1060,34 @@ export class QmdMemoryManager {
             throw error;
         }
         finally {
-            const purgeStart = performance.now();
-            phases.updateMs = purgeStart - updateStart;
-            // A later collection failing must not leave earlier removed plaintext behind: the debt was owed before the update.
-            // The purge itself skips spawning when nothing changed, no debt persists and no tombstone/orphan remains.
-            await this.#cleanupRemovedDocuments?.(removedDocuments, "superseded");
-            if (this.#cleanupRemovedDocuments)
-                phases.purgeMs = performance.now() - purgeStart;
+            phases.updateMs = performance.now() - updateStart;
         }
-        return phases;
+    }
+    /**
+     * Settles the purge an attempted update owes. Runs under the index write lock but outside the operation chain, so
+     * foreground searches never queue behind the purge worker. A later collection failing must not leave earlier removed
+     * plaintext behind: the debt was owed before the update. The purge itself skips spawning when nothing changed, no
+     * debt persists and no tombstone/orphan remains; an incomplete purge throws and keeps the debt for the next sync.
+     */
+    async #purgeRemoved(removedDocuments, phases) {
+        if (!this.#cleanupRemovedDocuments)
+            return;
+        const purgeStart = performance.now();
+        for (let attempt = 0;; attempt++) {
+            try {
+                // A retry owes no new debt: the busy attempt kept its tokens (marked compacted), so it only re-verifies the WAL.
+                await this.#cleanupRemovedDocuments(removedDocuments, "superseded", attempt === 0 ? undefined : false);
+                break;
+            }
+            catch (error) {
+                // A concurrent read (cluster fetch, lex lane) outside the operation chain can briefly pin the WAL.
+                const waitMs = WAL_BUSY_PURGE_RETRY_MS[attempt];
+                if (waitMs === undefined || this.#closed || !walCheckpointBusy(error))
+                    throw error;
+                await delay(waitMs);
+            }
+        }
+        phases.purgeMs = performance.now() - purgeStart;
     }
     /** Only background writers migrate the shared index, before their collection-scoped embed. */
     async #ensureSemanticChunking(store, signal) {
@@ -1099,20 +1123,33 @@ export class QmdMemoryManager {
         return this.#serializeIndexWrites(async () => {
             let watched = [];
             try {
-                const updated = await this.#enqueue(async () => {
-                    watched = [...this.#watchCollections];
-                    if (watchOnly && !watched.length)
-                        return;
-                    this.#watchCollections.clear();
-                    this.#dirty = true;
-                    const store = await this.#getStore();
-                    const selected = watchOnly ? watched : this.#indexSources.filter(source => source.kind !== "sessions").map(source => source.collection);
-                    const collections = selected.length || this.#oodaAgentId ? selected : undefined;
-                    return { store, collections, phases: await this.#updateAndPurge(store, collections, force) };
-                }, "sync");
+                const phases = { updateMs: 0, purgeMs: 0, embedMs: 0 };
+                let attempted = false;
+                let removedDocuments = 0;
+                let updated;
+                try {
+                    updated = await this.#enqueue(async () => {
+                        watched = [...this.#watchCollections];
+                        if (watchOnly && !watched.length)
+                            return;
+                        this.#watchCollections.clear();
+                        this.#dirty = true;
+                        const store = await this.#getStore();
+                        const selected = watchOnly ? watched : this.#indexSources.filter(source => source.kind !== "sessions").map(source => source.collection);
+                        const collections = selected.length || this.#oodaAgentId ? selected : undefined;
+                        attempted = true;
+                        removedDocuments = await this.#updateOwingPurge(store, phases, collections, force);
+                        return { store, collections };
+                    }, "sync");
+                }
+                finally {
+                    // Even a failed update may have committed a prefix that owes this purge; sync resolves only once it certifies.
+                    if (attempted)
+                        await this.#purgeRemoved(removedDocuments, phases);
+                }
                 if (!updated)
                     return;
-                const { store, collections, phases } = updated;
+                const { store, collections } = updated;
                 if (this.#embeddings) {
                     const start = performance.now();
                     await this.#ensureSemanticChunking(store);
@@ -1746,50 +1783,76 @@ export class QmdMemoryManager {
         const { timings, signal } = opts;
         const RRF_K = 60;
         const hits = new Map();
-        // Serialize native QMD work. Cancellation prevents further queries/collections.
-        for (const lane of ["lex", "vec"]) {
-            if (lane === "vec" && !this.#embeddings)
-                continue;
-            opts.signal?.throwIfAborted();
-            let candidates;
-            if (timings)
-                timings.activeLane = lane;
-            try {
-                candidates = await timeStage(lane === "lex" ? "bm25Ms" : "vectorMs", timings, signal, () => discoverLaneCandidates(store, queries[lane], collections, lane, {
-                    signal, allowedPaths, ...(lane === "vec" ? { vectorDbPath: this.#vectorDbPath, trace: vectorTrace(timings, signal) } : {}),
-                    ...(this.#candidatesPerLane !== undefined ? { candidatesPerLane: this.#candidatesPerLane } : {}),
-                }));
-            }
-            finally {
-                if (timings && !signal?.aborted)
-                    delete timings.activeLane;
-                if (lane === "vec" && timings?.vectorMs !== undefined) {
-                    timings.vectorOtherMs = unaccounted(timings.vectorMs, timings, vectorParts);
+        const laneOptions = { signal, allowedPaths,
+            ...(this.#candidatesPerLane !== undefined ? { candidatesPerLane: this.#candidatesPerLane } : {}) };
+        const trace = vectorTrace(timings, signal);
+        // File-backed worker path: start the vec query embedding (model threads) before the synchronous BM25 scan so the two
+        // overlap. Lanes still merge lex-then-vec, so RRF scores and tie-breaking match the sequential order. `vectorMs`
+        // spans from the embedding's start, so its stage parts (embedding + worker scan) never exceed it.
+        const overlapped = this.#embeddings && this.#vectorDbPath !== undefined;
+        let endVector;
+        let queryEmbedding;
+        if (overlapped) {
+            signal?.throwIfAborted();
+            // An invalid lex query rejects before the embedding can load or invoke the model.
+            validateLaneQuery(queries.lex, "lex");
+            endVector = startTiming("vectorMs", timings, signal);
+            queryEmbedding = startQueryEmbedding(store, queries.vec, { ...laneOptions, trace });
+            // Let the embedding reach the model before BM25 holds this thread.
+            await new Promise(resolve => setImmediate(resolve));
+        }
+        try {
+            // Serialize native QMD work. Cancellation prevents further queries/collections.
+            for (const lane of ["lex", "vec"]) {
+                if (lane === "vec" && !this.#embeddings)
+                    continue;
+                opts.signal?.throwIfAborted();
+                let candidates;
+                if (timings)
+                    timings.activeLane = lane;
+                const discover = () => discoverLaneCandidates(store, queries[lane], collections, lane, { ...laneOptions,
+                    ...(lane === "vec" ? { vectorDbPath: this.#vectorDbPath, trace, queryEmbedding } : {}) });
+                try {
+                    candidates = lane === "vec" && endVector ? await discover().finally(endVector)
+                        : await timeStage(lane === "lex" ? "bm25Ms" : "vectorMs", timings, signal, discover);
+                }
+                finally {
+                    if (timings && !signal?.aborted)
+                        delete timings.activeLane;
+                    if (lane === "vec" && timings?.vectorMs !== undefined) {
+                        timings.vectorOtherMs = unaccounted(timings.vectorMs, timings, vectorParts);
+                    }
+                }
+                for (const [index, hit] of candidates.entries()) {
+                    const rank = hit.bm25?.rank ?? hit.vector?.rank ?? index + 1;
+                    const contribution = 1 / (RRF_K + rank);
+                    const { ref } = hit;
+                    const key = JSON.stringify(ref
+                        ? [hit.file, ref.docHash, ref.chunkPos, ref.chunkLen]
+                        : [hit.file, hit.bestChunkPos, hit.bestChunk.trim()]);
+                    const existing = hits.get(key);
+                    if (existing) {
+                        existing.rrfScore += contribution;
+                        existing.topRank = Math.min(existing.topRank, rank);
+                        if (ref && ref.seq !== null && existing.hit.ref?.seq === null)
+                            existing.hit.ref = ref;
+                    }
+                    else {
+                        hits.set(key, {
+                            hit: { file: hit.file, body: hit.body, bestChunk: hit.bestChunk,
+                                chunkPos: hit.bestChunkPos, chunkLen: hit.bestChunk.length, displayPath: hit.file, score: 0, ref },
+                            rrfScore: contribution,
+                            topRank: rank,
+                        });
+                    }
                 }
             }
-            for (const [index, hit] of candidates.entries()) {
-                const rank = hit.bm25?.rank ?? hit.vector?.rank ?? index + 1;
-                const contribution = 1 / (RRF_K + rank);
-                const { ref } = hit;
-                const key = JSON.stringify(ref
-                    ? [hit.file, ref.docHash, ref.chunkPos, ref.chunkLen]
-                    : [hit.file, hit.bestChunkPos, hit.bestChunk.trim()]);
-                const existing = hits.get(key);
-                if (existing) {
-                    existing.rrfScore += contribution;
-                    existing.topRank = Math.min(existing.topRank, rank);
-                    if (ref && ref.seq !== null && existing.hit.ref?.seq === null)
-                        existing.hit.ref = ref;
-                }
-                else {
-                    hits.set(key, {
-                        hit: { file: hit.file, body: hit.body, bestChunk: hit.bestChunk,
-                            chunkPos: hit.bestChunkPos, chunkLen: hit.bestChunk.length, displayPath: hit.file, score: 0, ref },
-                        rrfScore: contribution,
-                        topRank: rank,
-                    });
-                }
-            }
+        }
+        finally {
+            // A failed lex lane or abort still freezes the embedding time already spent, then settles the orphaned embedding
+            // inside this queue slot so close() never disposes the model under it.
+            endVector?.();
+            await queryEmbedding?.catch(() => undefined);
         }
         // Passage-level RRF (k=60) with QMD's top-rank bonuses so rank-1 single-lane
         // hits compete cleanly alongside dual-lane matches before any candidate cap.

@@ -3018,3 +3018,68 @@ test("maxDuplicateGroups bounds exact-duplicate review tasks per page; 0 is unli
   assert.equal(await count(3), 3);
   assert.equal(await count(0), 14);
 });
+
+test("overlapping the vec query embedding with BM25 fuses exactly like sequential lanes and never leaks a rejection", async t => {
+  const root = await tempDir(t, "unblock-lane-overlap-");
+  const source = resolveSource(root, "*.md", "memory");
+  const dbPath = join(root, "index.sqlite");
+  const seed = await createStore({ dbPath, config: { collections: { [source.collection]: { path: root, pattern: "*.md" } } } });
+  const { internal } = seed;
+  const model = internal.llm!.embedModelName;
+  internal.ensureVecTable(2);
+  // Lex and vec rank these differently, so fusion exercises cross-lane merges, single-lane hits and rank-tie order.
+  for (const [name, text, vector] of [
+    ["first", "Heading\nfirst passage about lanterns", [1, 0]],
+    ["second", "Heading\nsecond passage lanterns lanterns lanterns", [0, 1]],
+    ["third", "Heading\nthird passage", [0.8, 0.6]],
+    ["fourth", "Heading\nfourth note about lanterns", [0.6, 0.8]],
+  ] as const) {
+    internal.insertContent(name, text, "2026-12-01");
+    internal.insertDocument(source.collection, name + ".md", name, name, "2026-12-01", "2026-12-01");
+    internal.insertEmbedding(name, 0, 8, new Float32Array(vector), model, "2026-12-01", 1, undefined, text.length - 8);
+  }
+  let hold: (() => Promise<void>) | undefined;
+  const embedStarts: boolean[] = [];
+  let embedTimings: import("../src/retrieval-timing.js").RetrievalTimings | undefined;
+  let fail = false;
+  const llm = internal.llm!;
+  t.mock.method(Object.getPrototypeOf(llm) as typeof llm, "embed", async () => {
+    embedStarts.push(embedTimings?.bm25Ms === undefined);
+    await hold?.();
+    if (fail) throw new Error("embedding model crashed");
+    return { embedding: [1, 0], model };
+  });
+  // Without a file-backed vector path the factory store runs the lanes strictly one after the other in-process.
+  const sequential = new QmdMemoryManager({ dbPath, workspaceDir: root, sources: [source], storeFactory: async () => seed });
+  const overlapped = new QmdMemoryManager({ dbPath, workspaceDir: root, sources: [source] });
+  t.after(async () => { await overlapped.close(); await sequential.close(); });
+  const queries = { lex: "lanterns passage", vec: "semantic lantern" };
+  const view = (hits: Awaited<ReturnType<QmdMemoryManager["searchCandidates"]>>) =>
+    hits.map(hit => [hit.path, hit.score, hit.snippet, hit.startLine]);
+  const expected = view(await sequential.searchCandidates(queries, {}));
+  assert.ok(expected.length >= 4, JSON.stringify(expected));
+
+  const timings: import("../src/retrieval-timing.js").RetrievalTimings = {};
+  embedTimings = timings;
+  // Hold the embedding until BM25 has finished: the two lanes demonstrably overlap.
+  hold = () => waitFor(() => timings.bm25Ms !== undefined, "BM25 to finish while the embedding is in flight");
+  embedStarts.length = 0;
+  assert.deepEqual(view(await overlapped.searchCandidates(queries, { timings })), expected);
+  assert.deepEqual(embedStarts, [true], "the embedding started before BM25 finished");
+  assert.ok(timings.vectorMs! >= timings.embeddingMs!, JSON.stringify(timings));
+  assert.ok(timings.vectorOtherMs! >= 0 && timings.vectorScanAttempts === 1, JSON.stringify(timings));
+
+  // A lex failure with an embedding that later rejects surfaces the lex error, never an unhandled rejection.
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown) => { unhandled.push(reason); };
+  process.on("unhandledRejection", onUnhandled);
+  t.after(() => { process.off("unhandledRejection", onUnhandled); });
+  hold = async () => { await delay(20); };
+  fail = true;
+  await assert.rejects(overlapped.searchCandidates({ ...queries, lex: "x".repeat(12_001) }, {}), /bm25Query exceeds/);
+  await delay(50);
+  assert.deepEqual(unhandled, []);
+  fail = false;
+  hold = undefined;
+  assert.deepEqual(view(await overlapped.searchCandidates(queries, {})), expected, "the queue recovers for the next search");
+});

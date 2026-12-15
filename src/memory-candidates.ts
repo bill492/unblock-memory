@@ -18,6 +18,9 @@ export function validateLaneQuery(query: string, lane: QueryLane): void {
   }
 }
 
+/** A vec-lane query embedding for the file-backed worker scan. */
+export type QueryEmbedding = { embedding: number[]; model: string };
+
 export type LaneCandidateOptions = {
   signal?: AbortSignal;
   allowedPaths?: AllowedDocumentPaths;
@@ -26,6 +29,8 @@ export type LaneCandidateOptions = {
   vectorDbPath?: string;
   /** Passages per lane before fusing lane rankings (default 10; `0` = the backend maximum). */
   candidatesPerLane?: number;
+  /** Worker path only: this vec query's embedding, already started by {@link startQueryEmbedding}. */
+  queryEmbedding?: Promise<QueryEmbedding | undefined>;
 };
 
 function laneDepth(candidatesPerLane = DEFAULT_CANDIDATES_PER_LANE): number {
@@ -34,11 +39,12 @@ function laneDepth(candidatesPerLane = DEFAULT_CANDIDATES_PER_LANE): number {
   return Math.min(candidatesPerLane, MAX_CANDIDATES_PER_LANE);
 }
 
-export async function scanQueryVector(store: QMDStore, dbPath: string, query: string, limit: number,
-  collections: string | string[], { signal, allowedPaths, trace }: LaneCandidateOptions) {
+/** Embeds a vec-lane query; `undefined` for a cold index (no vectors, so no model load) or a failed embed. */
+async function embedQueryVector(store: QMDStore, query: string,
+  { signal, trace }: Pick<LaneCandidateOptions, "signal" | "trace"> = {}): Promise<QueryEmbedding | undefined> {
   signal?.throwIfAborted();
   // Match QMD's cold-index fast path: don't load an embedding model for an index with no vectors.
-  if (!store.internal.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='vectors_vec'").get()) return [];
+  if (!store.internal.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='vectors_vec'").get()) return undefined;
   const { formatQueryForEmbedding } = await import("@unblocklabs/qmd");
   const llm = store.internal.llm!;
   signal?.throwIfAborted();
@@ -46,8 +52,30 @@ export async function scanQueryVector(store: QMDStore, dbPath: string, query: st
   const result = await llm.embed(formatQueryForEmbedding(query, llm.embedModelName), { isQuery: true });
   trace?.({ stage: "embedding", durationMs: performance.now() - start });
   signal?.throwIfAborted();
-  return result ? scanVectorInWorker(dbPath, { embedding: result.embedding, model: llm.embedModelName,
-    limit, collections, allowedPaths, signal, trace }) : [];
+  return result ? { embedding: result.embedding, model: llm.embedModelName } : undefined;
+}
+
+/**
+ * Starts the worker-path vec embedding ahead of the lex lane, after the same validation {@link discoverLaneCandidates}
+ * applies, so an invalid query never loads the model. The returned promise is pre-observed: a rejection surfaces only
+ * where the vec lane awaits it, never as an unhandled rejection when the lex lane throws or the caller aborts first.
+ */
+export function startQueryEmbedding(store: QMDStore, query: string, options: LaneCandidateOptions = {}) {
+  const pending = (async () => {
+    validateLaneQuery(query, "vec");
+    laneDepth(options.candidatesPerLane);
+    if (!query.trim()) throw new Error("discovery query must not be blank");
+    return embedQueryVector(store, query, options);
+  })();
+  pending.catch(() => { /* Observed by the vec lane. */ });
+  return pending;
+}
+
+export async function scanQueryVector(store: QMDStore, dbPath: string, query: string, limit: number,
+  collections: string | string[], { signal, allowedPaths, trace, queryEmbedding }: LaneCandidateOptions) {
+  const embedded = await (queryEmbedding ?? embedQueryVector(store, query, { signal, trace }));
+  signal?.throwIfAborted();
+  return embedded ? scanVectorInWorker(dbPath, { ...embedded, limit, collections, allowedPaths, signal, trace }) : [];
 }
 
 async function discoverWorkerCandidates(store: QMDStore, dbPath: string, query: string, limit: number,

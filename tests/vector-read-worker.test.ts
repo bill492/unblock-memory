@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { getEventListeners } from "node:events";
+import { getEventListeners, once } from "node:events";
 import { stat, symlink } from "node:fs/promises";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -133,4 +133,32 @@ test("native manager uses the reader for both search paths and joins it on close
     "reject invalid spans without promoting a lower-ranked hit");
   await manager.close();
   assert.equal(workers[1]!.threadId, -1);
+});
+
+test("a fence closes the live reader during its callback, then pre-starts a warm reader the next scan reuses", async t => {
+  const { dbPath, scan, workers } = await fixture(t);
+  assert.equal((await scanVectorInWorker(dbPath, scan)).length, 2);
+  assert.equal(workers.length, 1);
+  const started = once(process, "worker", { signal: AbortSignal.timeout(10_000) });
+  await withVectorReadFence(dbPath, async () => {
+    assert.equal(workers[0]!.threadId, -1, "no reader is open while fenced");
+    await new Promise(resolve => setTimeout(resolve, 50));
+    assert.equal(workers.length, 1, "nothing is pre-started until the callback settles");
+  });
+  const [warm] = await started as [Worker];
+  assert.equal(workers.length, 2, "the fence pre-starts a replacement reader before any scan");
+  assert.equal(workers[1], warm);
+  assert.equal((await scanVectorInWorker(dbPath, scan)).length, 2);
+  assert.equal(workers.length, 2, "the next scan reuses the warm reader instead of spawning");
+  await closeVectorReadWorker(dbPath);
+  assert.equal(workers[1]!.threadId, -1, "close joins the warm reader");
+});
+
+test("a fence with no live reader does not pre-start one", async t => {
+  const { dbPath, scan, workers } = await fixture(t);
+  await withVectorReadFence(dbPath, async () => {});
+  await new Promise(resolve => setTimeout(resolve, 50));
+  assert.equal(workers.length, 0);
+  assert.equal((await scanVectorInWorker(dbPath, scan)).length, 2);
+  assert.equal(workers.length, 1);
 });

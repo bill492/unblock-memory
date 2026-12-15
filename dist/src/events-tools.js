@@ -71,8 +71,8 @@ export function registerEventsTools(api, config, access, alwaysRegister = false)
     register("memory_events_search", "Search Transcript Messages", "Find exact IDs, error strings, or quoted phrases in conversation history. FTS5 supports AND/OR/NOT and prefix*. Use sort oldest/newest for first/latest, then read around the hit. Local SQLite, zero LLM cost; use memory_search for semantic or workspace Markdown recall.", { ...search, ...chatTypes, ...automationFilter }, async (context, params, signal) => {
         const page = { ...params, limit: params.limit ?? config.defaultSearchLimit, maxExcerptChars: params.maxExcerptChars ?? config.defaultSnippetMaxChars };
         const result = "transcriptSource" in context
-            ? await searchOodaEventTranscripts({ ...page, ...context, signal })
-            : searchEventTranscripts({ ...page, ...context }, { diagnostics: true });
+            ? await searchOodaEventTranscripts({ ...page, ...context, signal }, { matchBatchRows: config.matchBatchRows })
+            : await searchEventTranscripts({ ...page, ...context, signal }, { diagnostics: true, yieldEveryRows: config.yieldEveryRows, matchBatchRows: config.matchBatchRows });
         if (result.status !== "ok")
             return result;
         const diagnostics = "diagnostics" in result ? result.diagnostics : undefined;

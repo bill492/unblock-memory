@@ -45,6 +45,8 @@ export function conversationAudienceKey(chatType, provider, accountId, nativeCha
     const parts = [audiencePart(provider)?.toLowerCase(), audiencePart(accountId), channel];
     return parts.every(Boolean) ? `${chatType}:${parts.join(":")}` : undefined;
 }
+/** Brightness looks up resolved expectations by their explicit `evidence.sourcePath` link. Additive on existing stores. */
+const RESOLVED_SOURCE_INDEX = "idx_expectations_agent_resolved_source";
 export const EXPECTATIONS_SCHEMA = `CREATE TABLE IF NOT EXISTS expectations (
   id TEXT PRIMARY KEY,
   agent_id TEXT NOT NULL,
@@ -75,7 +77,9 @@ export const EXPECTATIONS_SCHEMA = `CREATE TABLE IF NOT EXISTS expectations (
 CREATE INDEX IF NOT EXISTS idx_expectations_agent_status_due ON expectations(agent_id, status, due_at_ms);
 CREATE INDEX IF NOT EXISTS idx_expectations_agent_audience ON expectations(agent_id, status, audience_key);
 CREATE INDEX IF NOT EXISTS idx_expectations_agent_channel ON expectations(agent_id, status, channel);
-CREATE INDEX IF NOT EXISTS idx_expectations_agent_person ON expectations(agent_id, status, subject_person_id);`;
+CREATE INDEX IF NOT EXISTS idx_expectations_agent_person ON expectations(agent_id, status, subject_person_id);
+CREATE INDEX IF NOT EXISTS ${RESOLVED_SOURCE_INDEX} ON expectations(agent_id, json_extract(evidence_json, '$.sourcePath'))
+  WHERE status != 'open';`;
 // Shared by the steward runner, Captain's Log, Overnight and Crystals. Linear in the input: the credential
 // key is matched from its keyword (the identifier text before it is kept verbatim, exactly as an unbounded `[\w-]*` prefix
 // did), its identifier tail is bounded and atomic (`(?=(…))\2`), and the URL scheme is bounded, so a long hyphen- or
@@ -305,7 +309,8 @@ export function ensureExpectationsSchema(db) {
         const version = db.prepare("SELECT version FROM memory_schema WHERE component=?").get(EXPECTATIONS_COMPONENT)?.version;
         if (version !== undefined && version !== EXPECTATIONS_SCHEMA_VERSION)
             throw new Error("Unsupported expectations schema version");
-        return version === EXPECTATIONS_SCHEMA_VERSION && columnExists(db, TABLE, "revision");
+        return version === EXPECTATIONS_SCHEMA_VERSION && columnExists(db, TABLE, "revision") &&
+            db.prepare("SELECT 1 FROM sqlite_master WHERE type='index' AND name=?").get(RESOLVED_SOURCE_INDEX) !== undefined;
     };
     ensureSchemaUnderWriteLock(db, ready, () => {
         db.exec(EXPECTATIONS_SCHEMA);

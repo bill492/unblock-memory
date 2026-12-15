@@ -87,7 +87,8 @@ const skill = DEFAULTS.skillWhisperer;
 const SKILL_LIMITS = { maxCandidates: skill.maxCandidates, maxDirectCatalogSkills: skill.maxDirectCatalogSkills,
   maxMatchesPerTurn: skill.maxMatchesPerTurn, maxInjectedChars: skill.maxInjectedChars, timeoutMs: skill.timeoutMs };
 const memory = DEFAULTS.memoryWhisperer;
-const MEMORY_LIMITS = { maxJudgeCandidates: memory.maxJudgeCandidates, maxFinalists: memory.maxFinalists,
+const MEMORY_LIMITS = { maxJudgeCandidates: memory.maxJudgeCandidates, maxConcurrentJudgments: memory.maxConcurrentJudgments,
+  maxFinalists: memory.maxFinalists,
   minJudgeBudgetMs: memory.minJudgeBudgetMs, renderReserveMs: memory.renderReserveMs,
   judgeConversationMaxBytes: memory.judgeConversationMaxBytes, judgeConversationMaxTokens: memory.judgeConversationMaxTokens,
   maxInjectedChars: memory.maxInjectedChars, maxTopics: memory.maxTopics, planningTimeoutMs: memory.planningTimeoutMs,
@@ -720,6 +721,9 @@ export function resolveConfig(value: unknown, host: "openclaw" | "ooda" = "openc
     defaultResults: integer(rawRetrieval.defaultResults, RETRIEVAL_DEFAULTS.defaultResults, "retrieval.defaultResults", 1),
     maxResults: integer(rawRetrieval.maxResults, RETRIEVAL_DEFAULTS.maxResults, "retrieval.maxResults"),
     candidatesPerLane: integer(rawRetrieval.candidatesPerLane, RETRIEVAL_DEFAULTS.candidatesPerLane, "retrieval.candidatesPerLane"),
+    // `0` = unlimited: `searchMemory` opens one judgment per judged candidate at once.
+    maxConcurrentJudgments: integer(rawRetrieval.maxConcurrentJudgments, RETRIEVAL_DEFAULTS.maxConcurrentJudgments,
+      "retrieval.maxConcurrentJudgments"),
   };
   const people = resolvePeople(config.people, host === "ooda");
   const peoplePrimer = resolvePeoplePrimer(config.peoplePrimer, corpora, people.enabled);

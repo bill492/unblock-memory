@@ -23,6 +23,8 @@ export type ExtractionConfig = {
     maxEntryBytes?: number;
     minSupport: number;
     minRetention: number;
+    /** Validation packs judged in parallel per chunk; `0` = unlimited. Omitted = `DEFAULTS.extraction.validatorConcurrency`. */
+    validatorConcurrency?: number;
     /** @deprecated Accepted for existing configs. Observations never replace prior facts. */
     minReplacement: number;
 } & ExtractionProposalLimits;

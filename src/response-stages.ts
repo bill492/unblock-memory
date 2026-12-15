@@ -37,7 +37,7 @@ export async function assessResponseStages(store: ResponseAuditStore, cohort: st
     sentiment: sentimentEnabled ? store.stage(cohort, e, "sentiment", keys.sentiment) : undefined,
     begin(stages: CoreResponseStage[]) {
       params.signal.throwIfAborted();
-      store.stageBegin(stages.map(stage => keys[stage]), Date.now());
+      store.stageBegin(stages.map(stage => keys[stage]), Date.now(), { cohort, e });
       usage.stageAttempts += stages.length;
     },
     save<K extends CoreResponseStage>(stage: K, result: ResponseStages[K]) {

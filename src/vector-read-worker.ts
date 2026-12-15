@@ -1,4 +1,4 @@
-import { realpathSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import { isMainThread, parentPort, workerData, type MessagePort } from "node:worker_threads";
 import type { SearchResult, VectorScanOptions, VectorSearchTiming } from "@unblocklabs/qmd";
@@ -28,9 +28,11 @@ function enqueue<T>(dbPath: string, run: (path: string) => Promise<T>): Promise<
   return result;
 }
 
-function openReader(dbPath: string) {
+/** `idle`: a pre-started reader that never holds the process open until it is given a scan. */
+function openReader(dbPath: string, idle = false) {
   const worker = spawnWorker(resolveWorkerSpec(new URL("./vector-read-worker.ts", import.meta.url)),
     { workerData: { kind: KIND, dbPath } });
+  if (idle) worker.unref();
   let pending: { id: number; resolve: (reply: Reply) => void; reject: (error: Error) => void } | undefined;
   let failure: Error | undefined;
   worker.once("error", error => { failure = error; }); // Node emits exit after error.
@@ -81,11 +83,20 @@ export async function scanVectorInWorker(dbPath: string, { signal, trace, ...opt
   }), signal);
 }
 
+/**
+ * Runs `fn` with no reader open on `dbPath` (e.g. while purge truncates the WAL). A reader that was live before the
+ * fence is replaced afterwards by a warm, unref'd one, so the next turn does not pay a cold worker spawn.
+ */
 export async function withVectorReadFence<T>(dbPath: string, fn: () => Promise<T>): Promise<T> {
   return enqueue(dbPath, async path => {
+    const wasOpen = readers.has(path);
     try { await readers.get(path)?.close(); }
     catch { /* The reader has exited; never let a crashed reader block purge maintenance. */ }
-    return fn();
+    try { return await fn(); }
+    finally {
+      // Best effort: a failed warm start only means the next scan spawns its reader cold.
+      if (wasOpen && !readers.has(path) && existsSync(path)) try { openReader(path, true); } catch { /* cold start */ }
+    }
   });
 }
 

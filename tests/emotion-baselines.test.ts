@@ -9,7 +9,7 @@ import { resolveConfig } from "../src/config.js";
 import { PeopleStore } from "../src/people-store.js";
 import { Worker } from "node:worker_threads";
 import { baselineFingerprint, baselineInputSnapshot, detectSentimentDrift, deviationReader, intensityProfiles, intensityReader,
-  purgedMessageReader, refreshEmotionBaselines, type SentimentDriftReport } from "../src/emotion-baselines.js";
+  MIDRANK_TIE_EPSILON, purgedMessageReader, refreshEmotionBaselines, type SentimentDriftReport } from "../src/emotion-baselines.js";
 import { ResponseAuditStore } from "../src/response-store.js";
 import { OutcomeLedgerStore } from "../src/outcome-ledger.js";
 import { runInsideOut, reportInsideOut, refreshInsideOutBaselines, reportInsideOutBaselines, linkInsideOutPeople,
@@ -1121,5 +1121,64 @@ test("legacy per-rubric purge tombstones backfill the rubric-independent (sessio
     assert.equal(purged("s1", "m1"), true, "legacy rubric-keyed purge carries over");
     assert.equal(purged("s1", "m2"), false);
     assert.equal(purged("s2", "m1"), false, "tombstones are session-scoped");
+  } finally { db.close(); }
+});
+
+test("O(N log N) intensityReader matches the per-row SQL aggregate for ties, window edges and NULL rubric/model", () => {
+  const db = new DatabaseSync(":memory:");
+  try {
+    db.exec(`CREATE TABLE inside_out (id INTEGER PRIMARY KEY, person_id TEXT, rubric TEXT, model TEXT, intensity_rubric TEXT,
+      error TEXT, intensity REAL, target_at INTEGER)`);
+    // The exact aggregate the reader ran once per row before it was batched.
+    const legacy = db.prepare(`SELECT count(*) n,avg(intensity) mean,
+        coalesce(sum(intensity<:value-${MIDRANK_TIE_EPSILON}),0) below,coalesce(sum(abs(intensity-:value)<=${MIDRANK_TIE_EPSILON}),0) tied
+      FROM inside_out WHERE person_id=:person AND rubric=:rubric AND model=:model AND intensity_rubric IS :intensityRubric
+        AND error IS NULL AND intensity IS NOT NULL AND target_at IS NOT NULL AND target_at<:at`);
+    let seed = 12345;
+    const random = () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648;
+    const pick = <T>(values: readonly T[]) => values[Math.floor(random() * values.length)]!;
+    const insert = db.prepare(`INSERT INTO inside_out (person_id,rubric,model,intensity_rubric,error,intensity,target_at)
+      VALUES (?,?,?,?,?,?,?)`);
+    db.exec("BEGIN");
+    for (let i = 0; i < 1_500; i++) {
+      const base = pick([0, 0.25, 1, 1.5, 2, 3]);
+      // Exact ties, values just inside/outside the tie tolerance, and arbitrary reals.
+      const intensity = pick([base, base, base + MIDRANK_TIE_EPSILON / 2, base + MIDRANK_TIE_EPSILON, base - MIDRANK_TIE_EPSILON * 2,
+        random() * 3, null]);
+      insert.run(pick(["p1", "p2", "p3"]), pick(["r1", "r1", "r1", null]), pick(["m1", "m1", "m2", null]),
+        pick(["ir1", "ir1", null]), random() < 0.05 ? "boom" : null, intensity,
+        // Coarse times create many same-instant rows that must not count each other.
+        random() < 0.03 ? null : Math.floor(random() * 300));
+    }
+    db.exec("COMMIT");
+    const rows = db.prepare("SELECT * FROM inside_out ORDER BY target_at,id").all();
+    for (const minInteractions of [1, 5, 40]) {
+      const reader = intensityReader(db, { minInteractions });
+      // Export order, then reversed and shuffled orders that force the cursor to rewind.
+      const shuffled = [...rows].sort(() => random() - 0.5);
+      for (const row of [...rows, ...[...rows].reverse(), ...shuffled]) {
+        const actual = reader(row);
+        if (row.error !== null || row.intensity === null || row.target_at === null) {
+          assert.equal(actual.count, 0);
+          continue;
+        }
+        const value = Number(row.intensity);
+        const stats = legacy.get({ person: row.person_id, rubric: row.rubric, model: row.model,
+          intensityRubric: row.intensity_rubric, at: row.target_at, value })!;
+        const count = Number(stats.n), label = JSON.stringify(row);
+        assert.equal(actual.count, count, label);
+        if (row.rubric === null || row.model === null) assert.equal(count, 0, "SQL = never matches a NULL rubric/model");
+        if (count === 0) { assert.equal(actual.intensityMean, null, label); }
+        else assert.ok(Math.abs(actual.intensityMean! - Number(stats.mean)) < 1e-12, label);
+        if (count < minInteractions) {
+          assert.equal(actual.status, "insufficient_history", label);
+          assert.equal(actual.intensityPercentile, null, label);
+          continue;
+        }
+        assert.equal(actual.status, "ok", label);
+        assert.equal(actual.intensityPercentile, (Number(stats.below) + Number(stats.tied) / 2) / count, label);
+        assert.ok(Math.abs(actual.intensitySpike! - Math.max(0, value - Number(stats.mean))) < 1e-12, label);
+      }
+    }
   } finally { db.close(); }
 });

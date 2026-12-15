@@ -221,7 +221,9 @@ type ValidationJudgment = { accepted: false; reason: "invalid_evidence" | "state
 
 export async function validateExtractedMemories(params: { proposals: readonly MemoryProposal[]; messages: ExtractionMessage[];
   newIds: string[]; existing?: PriorMemory[]; apiKey: string; endpoint?: string; model?: string; signal: AbortSignal;
-  thresholds: ValidationThresholds }): Promise<ValidationJudgment[]> {
+  thresholds: ValidationThresholds;
+  /** Packs judged in parallel; `1` (default) is serial, `0` is unlimited. */
+  concurrency?: number }): Promise<ValidationJudgment[]> {
   const { proposals, messages, newIds, thresholds, signal } = params;
   if (!proposals.length) return [];
   const messageById = new Map(messages.map(message => [message.id, message]));
@@ -238,14 +240,14 @@ export async function validateExtractedMemories(params: { proposals: readonly Me
   });
   if (!eligible.length) return judgments;
   const datedMessages = messages.map(datedMessage);
-  const packs = packDecisionState(eligible, limits.validatorBatchSize, limits.validatorBatchMaxStateBytes, items => ({
+  const packs = [...packDecisionState(eligible, limits.validatorBatchSize, limits.validatorBatchMaxStateBytes, items => ({
     messages: datedMessages, newMessageIds: newIds, proposals: items.map(({ claim }) => claim),
-  }));
-  for (const { items, state } of packs) {
-    signal.throwIfAborted();
+  }))];
+  const judgePack = async ({ items, state }: (typeof packs)[number], packSignal: AbortSignal) => {
+    packSignal.throwIfAborted();
     if (!state) {
       for (const { order } of items) judgments[order] = { accepted: false, reason: "state_too_large" };
-      continue;
+      return;
     }
     const questions: Record<`support_${number}`, ChoiceQuestion<"supported" | "contradicted" | "unsupported">> &
       Record<`retain_${number}`, NoulQuestion> = {};
@@ -254,7 +256,8 @@ export async function validateExtractedMemories(params: { proposals: readonly Me
       questions[`support_${index}`] = support;
       questions[`retain_${index}`] = retain;
     }
-    const { answers } = await decideWithModel({ ...params, timeoutMs: limits.validationTimeoutMs }, state, questions, { validateModel: false });
+    const { answers } = await decideWithModel({ ...params, signal: packSignal, timeoutMs: limits.validationTimeoutMs },
+      state, questions, { validateModel: false });
     for (const [index, { order }] of items.entries()) {
       const support = answers[`support_${index}`]!;
       const scores = {
@@ -267,6 +270,34 @@ export async function validateExtractedMemories(params: { proposals: readonly Me
         reason: "judged", scores, thresholds,
       };
     }
+  };
+  const concurrency = params.concurrency ?? limits.validatorConcurrency;
+  const width = concurrency === 0 ? packs.length : Math.min(Math.max(1, concurrency), packs.length);
+  if (width <= 1) {
+    for (const pack of packs) await judgePack(pack, signal);
+    return judgments;
+  }
+  // Each pack writes only its own `judgments[order]` slots, so completion order cannot reorder output.
+  // The first failure aborts in-flight siblings and stops dispatch, bounding the cost of a failed chunk.
+  const local = new AbortController();
+  const packSignal = AbortSignal.any([signal, local.signal]);
+  let next = 0;
+  let failure: { error: unknown } | undefined;
+  const lane = async () => {
+    while (!failure && next < packs.length) {
+      const pack = packs[next++]!;
+      try {
+        await judgePack(pack, packSignal);
+      } catch (error) {
+        failure ??= { error };
+        local.abort(error);
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: width }, lane));
+  if (failure) {
+    signal.throwIfAborted();
+    throw failure.error;
   }
   return judgments;
 }

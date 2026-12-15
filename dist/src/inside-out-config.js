@@ -4,7 +4,8 @@ export const HEARTBEAT_MS = 20_000;
 export function resolveInsideOut(value) {
     const defaults = { enabled: false, intervalMinutes: DEFAULTS.insideOut.defaultIntervalMinutes,
         maxInteractions: DEFAULTS.insideOut.defaultMaxInteractions, maxContextTokens: DEFAULTS.insideOut.defaultMaxContextTokens,
-        baselineMinInteractions: DEFAULTS.insideOut.defaultBaselineMinInteractions, leaseMs: LEASE_MS, heartbeatMs: HEARTBEAT_MS };
+        baselineMinInteractions: DEFAULTS.insideOut.defaultBaselineMinInteractions, leaseMs: LEASE_MS, heartbeatMs: HEARTBEAT_MS,
+        gradeConcurrency: DEFAULTS.insideOut.gradeConcurrency };
     if (value === undefined)
         return defaults;
     if (!value || typeof value !== "object" || Array.isArray(value))
@@ -29,6 +30,7 @@ export function resolveInsideOut(value) {
         maxInteractions: integer("maxInteractions", 0, Number.MAX_SAFE_INTEGER),
         maxContextTokens: integer("maxContextTokens", 256, Number.MAX_SAFE_INTEGER),
         baselineMinInteractions: integer("baselineMinInteractions", 1, Number.MAX_SAFE_INTEGER),
+        gradeConcurrency: integer("gradeConcurrency", 0, Number.MAX_SAFE_INTEGER),
         ...leaseTiming(integer("leaseMs", 2, Number.MAX_SAFE_INTEGER), v.heartbeatMs === undefined ? undefined : integer("heartbeatMs", 1, Number.MAX_SAFE_INTEGER)) };
 }
 /** An unset heartbeat keeps the default 1:6 renewal ratio against a configured lease. */

@@ -76,7 +76,7 @@ test("config defaults, nested overrides and strict boundaries", () => {
     },
     crystals: {
       enabled: true, intervalMinutes: 360, reclusterMinIntervalMinutes: 720, autoRecluster: true, minClusterSize: 3,
-      minDistinctSources: 2, minClusterWorthiness: 0.65, maxClustersPerRun: 0, maxMembersPerCluster: 12, stmStaleAfterMinutes: 20_160,
+      minDistinctSources: 2, minClusterWorthiness: 0.65, maxClustersPerRun: 0, maxMembersPerCluster: 12, readPageSize: 50, stmStaleAfterMinutes: 20_160,
       autoPromoteLtm: false, ltmPromoteMinHelped: 0, ltmPromoteMinHits: 5,
       allowedCorpora: ["memory", "knowledge"], timeoutMs: 0, prioritizeEmotionalSalience: true,
     },

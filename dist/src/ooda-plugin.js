@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { setImmediate as nextTurn, setTimeout as delay } from "node:timers/promises";
 import manifest from "../ooda.plugin.json" with { type: "json" };
 import { oodaConversationAudience, resolveOodaConfig } from "./ooda-config.js";
@@ -23,6 +24,7 @@ import { promptDecisionCredential, resolveDecisionCredential } from "./decision-
 import { HOT_PATH_BUSY_TIMEOUT_MS } from "./memory-database.js";
 import { nonBlank, record } from "./guards.js";
 import { createDisposableLongSignal, setLongInterval } from "./long-timer.js";
+import { scheduleO200kWarmup } from "./o200k.js";
 import { DEFAULTS } from "./defaults.js";
 import { isSqliteBusy, WorkStore } from "./work-store.js";
 import { jsonResult } from "./tool-result.js";
@@ -55,12 +57,21 @@ function peopleSighting(principal) {
     };
 }
 /** Coalesces transcript commits into debounced People identity writes and backed-off session sync passes. */
-function createCommitCoalescer(deps) {
-    const { agentId, stores, runtime, runtimeInit, sessionSyncEnabled, retry, signal, logger, warn } = deps;
+export function createCommitCoalescer(deps) {
+    const { agentId, stores, runtime, runtimeInit, sessionSyncEnabled, retry, maxWakeDeferralMs, signal, logger, warn } = deps;
     const pendingPeople = new Map();
     let scheduled;
+    let scheduledAt = 0;
     let requestedEpoch = 0;
     let sync = { status: "idle" };
+    /** Retrieval wakes in flight: an owed commit sync waits so indexing never competes with the turn's recall. */
+    let activeWakes = 0;
+    /** When active wakes first held back the current owed sync; bounded by `maxWakeDeferralMs` so busy agents still index. */
+    let deferredSince;
+    /** Wakes no longer hold the owed sync: none are in flight, or they have deferred it for `maxWakeDeferralMs`. */
+    function wakeHoldExpired(now) {
+        return !activeWakes || (maxWakeDeferralMs > 0 && deferredSince !== undefined && now - deferredSince >= maxWakeDeferralMs);
+    }
     function writePeopleSighting({ identity, corePersonId }, busyTimeoutMs) {
         const store = stores.get(agentId, { busyTimeoutMs });
         store.withBusyTimeout(busyTimeoutMs, () => store.observeIdentity(identity, { corePersonId }));
@@ -86,16 +97,30 @@ function createCommitCoalescer(deps) {
             if (sync.status === "idle")
                 sync = { status: "owed", retryAt: 0, retryDelayMs: retry.initialMs };
         }
-        if (scheduled || (!pendingPeople.size && sync.status !== "owed"))
+        // While a wake is in flight an owed sync stays owed (up to `maxWakeDeferralMs`); releasing the last wake re-queues it.
+        const now = performance.now();
+        deferredSince = sync.status === "owed" && activeWakes ? deferredSince ?? now : undefined;
+        const syncDue = sync.status === "owed" && (!activeWakes || maxWakeDeferralMs > 0);
+        if (!pendingPeople.size && !syncDue)
             return;
-        const afterMs = !pendingPeople.size && sync.status === "owed"
-            ? Math.min(MAX_TIMER_MS, Math.max(COMMIT_COALESCE_MS, sync.retryAt - performance.now())) : COMMIT_COALESCE_MS;
+        const syncAt = sync.status === "owed" ? Math.max(sync.retryAt, deferredSince === undefined ? 0 : deferredSince + maxWakeDeferralMs) : now;
+        const afterMs = !pendingPeople.size
+            ? Math.min(MAX_TIMER_MS, Math.max(COMMIT_COALESCE_MS, syncAt - now)) : COMMIT_COALESCE_MS;
+        // An earlier timer already covers this request; a later one (deferral deadline, backoff) yields to a sooner need.
+        if (scheduled) {
+            if (scheduledAt <= now + afterMs)
+                return;
+            clearTimeout(scheduled);
+        }
+        scheduledAt = now + afterMs;
         scheduled = setTimeout(() => {
             scheduled = undefined;
             if (signal.aborted)
                 return;
             flushPeople(HOT_PATH_BUSY_TIMEOUT_MS);
-            if (sync.status === "owed" && performance.now() >= sync.retryAt) {
+            const fired = performance.now();
+            if (sync.status === "owed" && wakeHoldExpired(fired) && fired >= sync.retryAt) {
+                deferredSince = undefined;
                 const epoch = requestedEpoch;
                 const { retryDelayMs } = sync;
                 let succeeded = false;
@@ -124,6 +149,18 @@ function createCommitCoalescer(deps) {
         queue,
         cancelTimer() { clearTimeout(scheduled); },
         runningSync() { return sync.status === "running" ? [sync.done] : []; },
+        /** Defers commit-triggered sync until the returned release runs (idempotent: call it on settle and at the deadline). */
+        beginWake() {
+            activeWakes++;
+            let released = false;
+            return () => {
+                if (released)
+                    return;
+                released = true;
+                if (--activeWakes === 0 && sync.status === "owed")
+                    queue(false);
+            };
+        },
         observePeopleWake(principal) {
             const sighting = peopleSighting(principal);
             if (!sighting || sighting.corePersonId === undefined)
@@ -370,7 +407,7 @@ function instance(host, settings, diagnostics) {
     const coalescer = createCommitCoalescer({
         agentId: env.agentId, stores, runtime, runtimeInit: i,
         sessionSyncEnabled: config.corpora.some(corpus => corpus.kind === "sessions"),
-        retry: settings.syncRetry, signal, logger: host.logger, warn,
+        retry: settings.syncRetry, maxWakeDeferralMs: DEFAULTS.sessionSync.maxWakeDeferralMs, signal, logger: host.logger, warn,
     });
     function start() {
         disposers.push(host.transcripts.onCommitted(({ kind, principal }) => {
@@ -393,6 +430,17 @@ function instance(host, settings, diagnostics) {
             warn: message => { if (!signal.aborted)
                 host.logger.warn(message); },
         })).catch(warn);
+        disposers.push(scheduleO200kWarmup());
+        // Open an existing index and load its models before the first wake, not inside it. A cold store stays cold: its first
+        // sync or search creates it, exactly as before.
+        void track((async () => {
+            await nextTurn(undefined, { signal });
+            if (signal.aborted || !existsSync(env.indexPath))
+                return;
+            const { error } = await runtime.getMemorySearchManager(i);
+            if (error)
+                throw new Error(error);
+        })()).catch(warn);
         if (settings.intervalMs) {
             const interval = setLongInterval(() => coalescer.queue(true), settings.intervalMs, { unref: true });
             disposers.push(() => interval.clear());
@@ -491,6 +539,10 @@ function instance(host, settings, diagnostics) {
             ooda: ctx, abortSignal,
             ...(!internalWake && surface === "user" && principal.isBot === false ? { inputProvenance: { kind: "external_user" } } : {}),
         };
+        // A retrieval wake holds back commit-triggered sync until it settles or its deadline passes, whichever comes first.
+        const releaseWake = kind === "retrieval" ? coalescer.beginWake() : undefined;
+        if (releaseWake)
+            deadline?.signal.addEventListener("abort", releaseWake, { once: true });
         return track(build(surface, { prompt, messages, currentUserMessage: cleanUserText, currentUserMessageId: ctx.ingressEventId }, context, deadline?.signal)
             .then(result => {
             if (kind === "retrieval") {
@@ -507,6 +559,7 @@ function instance(host, settings, diagnostics) {
         })
             .finally(() => {
             deadline?.dispose();
+            releaseWake?.();
             if (deadline?.signal.aborted)
                 work.abort(deadline.signal.reason);
         }));

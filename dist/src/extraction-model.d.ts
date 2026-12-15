@@ -63,5 +63,7 @@ export declare function validateExtractedMemories(params: {
     model?: string;
     signal: AbortSignal;
     thresholds: ValidationThresholds;
+    /** Packs judged in parallel; `1` (default) is serial, `0` is unlimited. */
+    concurrency?: number;
 }): Promise<ValidationJudgment[]>;
 export {};

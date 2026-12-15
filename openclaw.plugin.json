@@ -1,7 +1,7 @@
 {
   "id": "unblock-memory",
   "name": "Unblock Memory",
-  "version": "0.31.12",
+  "version": "0.31.13",
   "description": "Indexes, retrieves, and analyzes configured workspace memory with existing QMD vectors.",
   "kind": "memory",
   "activation": {
@@ -316,6 +316,12 @@
             "type": "integer",
             "minimum": 1,
             "description": "Lease renewal period in milliseconds; must be shorter than leaseMs. Unset: min(20000, leaseMs / 6)."
+          },
+          "gradeConcurrency": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991,
+            "description": "Interactions graded by the decision model at once. Default 1 (serial); 0 = unlimited."
           }
         }
       },
@@ -379,6 +385,12 @@
             "type": "integer",
             "minimum": 0,
             "description": "Evidence quotes kept per proposal. 0 = unlimited."
+          },
+          "validatorConcurrency": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991,
+            "description": "Validation packs judged in parallel per chunk. Default 1 (serial); 0 = unlimited."
           },
           "minSupport": {
             "type": "number",
@@ -555,6 +567,12 @@
             "type": "integer",
             "minimum": 0,
             "description": "Maximum sessions visited per pass; 0 is unlimited."
+          },
+          "episodeConcurrency": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991,
+            "description": "Episodes judged by the decision model at once within a session. Default 1 (serial); 0 = unlimited."
           },
           "maxSessionEvents": {
             "type": "integer",
@@ -896,6 +914,18 @@
             "type": "integer",
             "minimum": 0,
             "maximum": 9007199254740991
+          },
+          "yieldEveryRows": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991,
+            "description": "Transcript search rows scanned between event-loop yields and cancellation checks. Default 200; 0 = never yield."
+          },
+          "matchBatchRows": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991,
+            "description": "Candidate messages matched per scratch FTS5 query in transcript search. Default 64; 0 = one batch for the whole scan."
           }
         }
       },
@@ -917,6 +947,11 @@
             "type": "integer",
             "minimum": 0,
             "description": "Candidate budget per retrieval lane; 0 uses all available candidates."
+          },
+          "maxConcurrentJudgments": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "memory_search decision-model judgments in flight at once. Default 8; 0 = unlimited."
           }
         }
       },
@@ -1198,6 +1233,11 @@
             "type": "integer",
             "minimum": 0,
             "description": "Maximum candidates judged per turn; 0 is unlimited."
+          },
+          "maxConcurrentJudgments": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Decision-model judgments in flight at once per turn. Default 8; 0 = unlimited."
           },
           "minJudgeBudgetMs": {
             "type": "integer",
@@ -2349,6 +2389,12 @@
                 "type": "integer",
                 "minimum": 0,
                 "description": "Evidence members per synthesis, gathered across analysis pages. Includes temporal endpoints and bounded salient evidence. Default 12; 0 = every eligible member."
+              },
+              "readPageSize": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991,
+                "description": "Cluster members fetched per analysis read while auditing a cluster; independent of maxMembersPerCluster. Default 50; 0 = the whole cluster in one read."
               },
               "stmStaleAfterMinutes": {
                 "type": "integer",

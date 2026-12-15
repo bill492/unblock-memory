@@ -60,9 +60,14 @@ export declare function searchEventTranscripts(input: Access & Filters & Page & 
     role?: Role;
     sort?: "relevance" | "newest" | "oldest";
     maxExcerptChars?: number;
+    signal?: AbortSignal;
 }, options?: {
-    diagnostics: boolean;
-}): Unavailable | {
+    diagnostics?: boolean;
+    /** Check `signal` and yield to the event loop every N scanned rows (`eventsTools.yieldEveryRows`; `0` = never). */
+    yieldEveryRows?: number;
+    /** Candidate texts matched per scratch FTS5 query (`eventsTools.matchBatchRows`; `0` = all at the end of the scan). */
+    matchBatchRows?: number;
+}): Promise<Unavailable | {
     status: "unavailable";
     reason: string;
 } | {
@@ -81,8 +86,8 @@ export declare function searchEventTranscripts(input: Access & Filters & Page & 
         channel: string | null;
         chatType: ChatType | null;
         displayName: string | null;
+        role: Role;
         sessionId: string;
-        role: "user" | "assistant";
         timestamp: number;
         score: number;
     }[];
@@ -94,7 +99,7 @@ export declare function searchEventTranscripts(input: Access & Filters & Page & 
         stale: number;
     };
     reason?: undefined;
-};
+}>;
 type ReadEvent = {
     seq: number;
     activePosition: number;
@@ -183,9 +188,12 @@ export declare function listOodaEventSessions(input: OodaAccess & Filters & Page
     total: number;
     hasMore: boolean;
 }>;
-export declare function searchOodaEventTranscripts(input: OodaSearch): Promise<Unavailable | {
+export declare function searchOodaEventTranscripts(input: OodaSearch, options?: {
+    /** Candidate texts matched per scratch FTS5 query (`eventsTools.matchBatchRows`; `0` = all at the end of each session). */
+    matchBatchRows?: number;
+}): Promise<Unavailable | {
     status: "ok";
-    hits: {
+    hits: (Omit<{
         sessionId: string;
         messageId: string | null;
         seq: number;
@@ -198,9 +206,11 @@ export declare function searchOodaEventTranscripts(input: OodaSearch): Promise<U
         rewriteGeneration: string;
         senderId: string | null;
         displayName: string | null;
+        text: string;
+    }, "text"> & {
         score: number;
         snippet: string;
-    }[];
+    })[];
     totalMatched: number;
     hasMore: boolean;
     queryMode: "fts5" | "literal_fallback";

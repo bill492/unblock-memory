@@ -19,13 +19,16 @@ export function extractionProposalLimits(config: ExtractionProposalLimits) {
 export type ExtractionConfig = { enabled: boolean; publish: boolean; intervalMinutes: number;
   chatTypes: ChatType[]; historyMessages: number; maxBatches: number; maxEntryBytes?: number;
   minSupport: number; minRetention: number;
+  /** Validation packs judged in parallel per chunk; `0` = unlimited. Omitted = `DEFAULTS.extraction.validatorConcurrency`. */
+  validatorConcurrency?: number;
   /** @deprecated Accepted for existing configs. Observations never replace prior facts. */
   minReplacement: number } & ExtractionProposalLimits;
 export function resolveExtraction(value: unknown, corpora: readonly CorpusConfig[]): ExtractionConfig {
   const defaults = { enabled: false, publish: false, intervalMinutes: DEFAULTS.extraction.intervalMinutes,
     chatTypes: [], historyMessages: DEFAULTS.extraction.historyMessages, maxBatches: DEFAULTS.extraction.maxBatches,
     maxEntryBytes: 0, ...extractionProposalLimits({}), minSupport: DEFAULTS.extraction.minSupport,
-    minRetention: DEFAULTS.extraction.minRetention, minReplacement: DEFAULTS.extraction.minReplacement };
+    minRetention: DEFAULTS.extraction.minRetention, minReplacement: DEFAULTS.extraction.minReplacement,
+    validatorConcurrency: DEFAULTS.extraction.validatorConcurrency };
   if (value === undefined) return defaults;
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("extraction must be an object");
   const v = value as Record<string, unknown>;
@@ -42,7 +45,7 @@ export function resolveExtraction(value: unknown, corpora: readonly CorpusConfig
   }
   if (enabled && !chatTypes.length) throw new Error("extraction requires explicit approved chatTypes");
   if (enabled && corpora.some(c => c.name === "extracted")) throw new Error("extraction reserves the derived corpus name extracted");
-  const integer = (key: "intervalMinutes" | "historyMessages" | "maxBatches" | "maxEntryBytes" | keyof ExtractionProposalLimits) => {
+  const integer = (key: "intervalMinutes" | "historyMessages" | "maxBatches" | "maxEntryBytes" | "validatorConcurrency" | keyof ExtractionProposalLimits) => {
     const n = given(key);
     if (typeof n !== "number" || !Number.isSafeInteger(n) || n < 0) throw new Error(`Invalid extraction.${key}`);
     return n;
@@ -56,5 +59,6 @@ export function resolveExtraction(value: unknown, corpora: readonly CorpusConfig
     historyMessages: integer("historyMessages"), maxBatches: integer("maxBatches"),
     maxEntryBytes: integer("maxEntryBytes"), maxProposals: integer("maxProposals"), maxFactChars: integer("maxFactChars"),
     maxQuoteChars: integer("maxQuoteChars"), maxEvidencePerProposal: integer("maxEvidencePerProposal"),
-    minSupport: probability("minSupport"), minRetention: probability("minRetention"), minReplacement: probability("minReplacement") };
+    minSupport: probability("minSupport"), minRetention: probability("minRetention"), minReplacement: probability("minReplacement"),
+    validatorConcurrency: integer("validatorConcurrency") };
 }

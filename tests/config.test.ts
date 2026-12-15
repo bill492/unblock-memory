@@ -92,12 +92,14 @@ test("event tool config inherits the session ACL, rejects invalid settings, and 
   const eventsTools = {
     enabled: false, chatTypes: [], defaultSearchLimit: 0, defaultSessionsLimit: 0,
     defaultReadEvents: 0, defaultReadRadius: 0, defaultReadMaxChars: 0, defaultReadMaxEvents: 0, defaultSnippetMaxChars: 0,
+    yieldEveryRows: 0, matchBatchRows: 0,
   };
   const valid = validate({ corpora, eventsTools });
   assert.equal(valid.ok, true, JSON.stringify(valid.errors));
   assert.deepEqual(resolveConfig(valid.value).eventsTools, eventsTools);
   for (const invalid of [null, [], { enabled: "yes" }, { chatTypes: ["public"] }, { chatTypes: null },
-    { defaultSessionsLimit: -1 }, { defaultSearchLimit: 1.5 }, { defaultReadMaxEvents: Number.MAX_SAFE_INTEGER + 1 }, { extra: 1 }]) {
+    { defaultSessionsLimit: -1 }, { defaultSearchLimit: 1.5 }, { defaultReadMaxEvents: Number.MAX_SAFE_INTEGER + 1 }, { extra: 1 },
+    { yieldEveryRows: -1 }, { matchBatchRows: 1.5 }]) {
     assert.equal(validate({ eventsTools: invalid }).ok, false, JSON.stringify(invalid));
     assert.throws(() => resolveConfig({ eventsTools: invalid }), /eventsTools/);
   }
@@ -403,9 +405,9 @@ test("host schema and runtime preserve large budgets and explicit zero sentinels
       { name: "sessions", kind: "sessions", syncIntervalMinutes: 1500, maxExpandedTokens: 0 },
     ],
     decisionModel: { timeoutMs: 60_000 },
-    retrieval: { defaultResults: 25, maxResults: 0, candidatesPerLane: 0 },
+    retrieval: { defaultResults: 25, maxResults: 0, candidatesPerLane: 0, maxConcurrentJudgments: 0 },
     memoryWhisperer: { maxHints: 0, timeoutMs: 25_000, cooldownTurns: 1001, planningTurnShare: 0,
-      maxTopics: 20, maxJudgeCandidates: 30, maxFinalists: 15, maxInjectedChars: 7500,
+      maxTopics: 20, maxJudgeCandidates: 30, maxConcurrentJudgments: 0, maxFinalists: 15, maxInjectedChars: 7500,
       minJudgeBudgetMs: 0, renderReserveMs: 0, judgeConversationMaxBytes: 0, judgeConversationMaxTokens: 0,
       planningTimeoutMs: 21_000, gateTimeoutMs: 0, extractTimeoutMs: 18_000 },
     skillWhisperer: { maxCandidates: 0, maxDirectCatalogSkills: 700, maxMatchesPerTurn: 10, maxInjectedChars: 9000, timeoutMs: 0 },
@@ -435,20 +437,25 @@ test("host schema and runtime preserve large budgets and explicit zero sentinels
   assert.partialDeepStrictEqual(resolveConfig(large.value), aboveOldCaps);
   // Cross-wave limits: every `0 = unlimited` key resolvers accept is also declared in the host manifest.
   const zeroLimits = {
-    extraction: { maxEntryBytes: 0, maxProposals: 0, maxFactChars: 0, maxQuoteChars: 0, maxEvidencePerProposal: 0 },
-    responseAudit: { maxSessionEvents: 0, maxSessionBytes: 0, maxEpisodeChars: 0, maxFollowupChars: 0, maxFollowupMessages: 0,
+    extraction: { maxEntryBytes: 0, maxProposals: 0, maxFactChars: 0, maxQuoteChars: 0, maxEvidencePerProposal: 0,
+      validatorConcurrency: 0 },
+    responseAudit: { episodeConcurrency: 0, maxSessionEvents: 0, maxSessionBytes: 0, maxEpisodeChars: 0, maxFollowupChars: 0, maxFollowupMessages: 0,
       maxFeedbackMessages: 0, memoryCandidateMaxDocChars: 0, memoryCandidateLimit: 0 },
     peoplePrimer: { minUsefulness: 0, maxEvidencePerQuestion: 0, maxUncertainPerQuestion: 0 },
     recallLedger: { maxQueueSize: 0, shutdownTimeoutMs: 0 },
-    insideOut: { intervalMinutes: 525_600, baselineMinInteractions: 50_000, leaseMs: 600_000, heartbeatMs: 60_000 },
+    insideOut: { intervalMinutes: 525_600, baselineMinInteractions: 50_000, leaseMs: 600_000, heartbeatMs: 60_000, gradeConcurrency: 0 },
   };
   const zeroHost = validate(zeroLimits);
   assert.equal(zeroHost.ok, true, JSON.stringify(zeroHost.errors));
   assert.partialDeepStrictEqual(resolveConfig(zeroHost.value), zeroLimits);
   const ledgerDefaults = resolveConfig({}).recallLedger;
   assert.deepEqual([ledgerDefaults.maxQueueSize, ledgerDefaults.shutdownTimeoutMs], [256, 3500]);
+  const defaults = resolveConfig({});
+  assert.deepEqual([defaults.retrieval.maxConcurrentJudgments, defaults.memoryWhisperer.maxConcurrentJudgments,
+    defaults.eventsTools.yieldEveryRows, defaults.eventsTools.matchBatchRows], [8, 8, 200, 64]);
   for (const bad of [
-    { retrieval: { defaultResults: 0 } }, { retrieval: { candidatesPerLane: -1 } },
+    { retrieval: { defaultResults: 0 } }, { retrieval: { candidatesPerLane: -1 } }, { retrieval: { maxConcurrentJudgments: -1 } },
+    { memoryWhisperer: { maxConcurrentJudgments: 1.5 } }, { steward: { crystals: { readPageSize: -1 } } },
     { memoryWhisperer: { planningTurnShare: 1.1 } }, { skillWhisperer: { maxCandidates: 1.5 } },
     { responseAudit: { maxSessionsPerPass: -1 } }, { recallLedger: { retentionDays: -1 } },
     { steward: { work: { maxStrikes: -1 } } }, { steward: { provider: { maxSchemaRetries: 1.5 } } },
@@ -856,7 +863,7 @@ test("steward.crystals and steward.overnight are on by default; host manifest an
   const steward = resolveConfig(host.value).steward;
   assert.deepEqual(steward.crystals, {
     enabled: true, intervalMinutes: 360, reclusterMinIntervalMinutes: 720, autoRecluster: true, minClusterSize: 3, maxClustersPerRun: 0,
-    minDistinctSources: 2, minClusterWorthiness: 0.65, maxMembersPerCluster: 12, stmStaleAfterMinutes: 20_160,
+    minDistinctSources: 2, minClusterWorthiness: 0.65, maxMembersPerCluster: 12, readPageSize: 50, stmStaleAfterMinutes: 20_160,
     autoPromoteLtm: false, ltmPromoteMinHelped: 0, ltmPromoteMinHits: 5,
     allowedCorpora: ["memory", "knowledge"], timeoutMs: 0, prioritizeEmotionalSalience: true,
   });
@@ -868,7 +875,7 @@ test("steward.crystals and steward.overnight are on by default; host manifest an
   });
   const tuned = { steward: {
     crystals: { enabled: false, intervalMinutes: 30, reclusterMinIntervalMinutes: 0, autoRecluster: false, minClusterSize: 1,
-      minDistinctSources: 0, minClusterWorthiness: 0, maxClustersPerRun: 4, maxMembersPerCluster: 0, stmStaleAfterMinutes: 0,
+      minDistinctSources: 0, minClusterWorthiness: 0, maxClustersPerRun: 4, maxMembersPerCluster: 0, readPageSize: 0, stmStaleAfterMinutes: 0,
       autoPromoteLtm: true, ltmPromoteMinHelped: 3, ltmPromoteMinHits: 0,
       allowedCorpora: ["memory", "knowledge", "sessions"], timeoutMs: 5000,
       prioritizeEmotionalSalience: false },

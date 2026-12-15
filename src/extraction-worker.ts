@@ -76,6 +76,7 @@ async function validateProposals(params: {
     proposals, messages, newIds,
     apiKey, endpoint: config.decisionModel.endpoint, model: config.decisionModel.model, signal,
     thresholds: { minSupport: config.extraction.minSupport, minRetention: config.extraction.minRetention },
+    concurrency: config.extraction.validatorConcurrency ?? DEFAULTS.extraction.validatorConcurrency,
   }) : [];
   for (const [order, proposal] of proposals.entries()) {
     const judgment = judgments[order]!;
@@ -158,10 +159,16 @@ async function processSession(params: {
     if (matches) store.markVerified(session.sessionId, owner);
     return sessionOutcome();
   }
-  const checkpoint = store.checkpoint(session, owner, since, policyFingerprint);
   const expectedCompleteRevision = session.sourceRevision === undefined
     ? undefined
     : buildCompleteRevision(session.sourceRevision, policyFingerprint);
+  // Read-only fast path, after anchor verification: an already-complete session whose checkpoint() would
+  // be a pure `resume` with no metadata write skips the write transaction (and its lease-renew fsync).
+  if (expectedCompleteRevision !== undefined &&
+      store.isUnchangedSession(session, owner, expectedCompleteRevision, policyFingerprint, since)) {
+    return sessionOutcome({ unchanged: 1 });
+  }
+  const checkpoint = store.checkpoint(session, owner, since, policyFingerprint);
   if (expectedCompleteRevision !== undefined && checkpoint.completeRevision === expectedCompleteRevision) {
     return sessionOutcome({ unchanged: 1 });
   }

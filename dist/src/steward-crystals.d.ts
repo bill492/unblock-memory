@@ -13,6 +13,8 @@ export declare const CRYSTALS_DEFAULTS: {
     readonly minClusterWorthiness: 0.65;
     readonly maxClustersPerRun: 0;
     readonly maxMembersPerCluster: 12;
+    /** Cluster members fetched per analysis read (`0` = the whole cluster in one read); independent of `maxMembersPerCluster`. */
+    readonly readPageSize: 50;
     readonly stmStaleAfterMinutes: 20160;
     readonly autoPromoteLtm: false;
     readonly ltmPromoteMinHelped: 0;
@@ -73,6 +75,8 @@ export type CrystalsPassOptions = {
     syntheticInput?: SyntheticInputFilterConfig;
     maxClustersPerRun?: number;
     maxMembersPerCluster?: number;
+    /** Members per `fetchCluster` page while auditing a cluster (`0` = whole cluster in one read). */
+    readPageSize?: number;
     stmStaleAfterMinutes?: number;
     autoPromoteLtm?: boolean;
     ltmPromoteMinHits?: number;

@@ -30,6 +30,8 @@ export type ResponseAuditConfig = {
   maxSessionsPerPass: number;
   intervalMinutes: number;
   deadlineMs?: number;
+  /** Episodes judged concurrently within one session; 1 = serial, 0 = unlimited. Never part of a cohort or revision. */
+  episodeConcurrency?: number;
   memoryCorpora: string[];
 } & Partial<typeof episodeLimits & typeof memoryLimits>;
 
@@ -49,7 +51,7 @@ export function resolveResponseAudit(value: unknown, corpora: readonly CorpusCon
     historyMessages: DEFAULTS.responseAudit.defaultHistoryMessages, lookbackDays: DEFAULTS.responseAudit.defaultLookbackDays,
     maxEpisodes: DEFAULTS.responseAudit.defaultMaxEpisodes, maxSessionsPerPass: DEFAULTS.responseAudit.maxSessionsPerPass,
     intervalMinutes: DEFAULTS.responseAudit.defaultIntervalMinutes, deadlineMs: DEFAULTS.responseAudit.deadlineMs,
-    memoryCorpora: [], ...episodeLimits, ...memoryLimits };
+    episodeConcurrency: DEFAULTS.responseAudit.episodeConcurrency, memoryCorpora: [], ...episodeLimits, ...memoryLimits };
   if (value === undefined) return defaults;
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("responseAudit must be an object");
   const v = value as Record<string, unknown>;
@@ -77,6 +79,7 @@ export function resolveResponseAudit(value: unknown, corpora: readonly CorpusCon
     throw new Error("responseAudit.memoryCorpora must name configured file corpora");
   }
   const integer = (key: "historyMessages" | "lookbackDays" | "maxEpisodes" | "maxSessionsPerPass" | "intervalMinutes" | "deadlineMs" |
+    "episodeConcurrency" |
     keyof typeof episodeLimits | keyof typeof memoryLimits) => {
     const n = given(key);
     if (typeof n !== "number" || !Number.isSafeInteger(n) || n < 0) throw new Error(`invalid responseAudit.${key}`);
@@ -84,7 +87,8 @@ export function resolveResponseAudit(value: unknown, corpora: readonly CorpusCon
   };
   return { enabled, sentimentEnabled, senderIds, chatTypes, memoryCorpora, historyMessages: integer("historyMessages"),
     lookbackDays: integer("lookbackDays"), maxEpisodes: integer("maxEpisodes"), maxSessionsPerPass: integer("maxSessionsPerPass"),
-    intervalMinutes: integer("intervalMinutes"), deadlineMs: integer("deadlineMs"), maxSessionEvents: integer("maxSessionEvents"), maxSessionBytes: integer("maxSessionBytes"),
+    intervalMinutes: integer("intervalMinutes"), deadlineMs: integer("deadlineMs"),
+    episodeConcurrency: integer("episodeConcurrency"), maxSessionEvents: integer("maxSessionEvents"), maxSessionBytes: integer("maxSessionBytes"),
     maxEpisodeChars: integer("maxEpisodeChars"), maxFollowupChars: integer("maxFollowupChars"),
     maxFollowupMessages: integer("maxFollowupMessages"), maxFeedbackMessages: integer("maxFeedbackMessages"),
     memoryCandidateMaxDocChars: integer("memoryCandidateMaxDocChars"), memoryCandidateLimit: integer("memoryCandidateLimit") };

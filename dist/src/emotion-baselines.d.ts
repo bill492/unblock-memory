@@ -199,6 +199,11 @@ export type RelativeIntensity = {
 /**
  * One-sided upper-tail intensity relative to the person's own earlier grades. Prepared once per export.
  * A stoic person's rare 2 lands near the top of their distribution even though it is only "clear" in absolute terms.
+ *
+ * Each `(person, rubric, model, intensity rubric)` history is read once, on first use, and replayed through a
+ * `RunningRank` with a forward cursor, so an export in `target_at` order costs O(N log N) instead of one aggregate scan
+ * per row. Matching keeps the original SQL semantics: `rubric`/`model` compare with `=` (a NULL never matches, so such
+ * rows have no history), `intensity_rubric` with `IS`. History is snapshotted per group, so use a fresh reader per export.
  */
 export declare function intensityReader(db: DatabaseSync, options?: {
     minInteractions?: number;

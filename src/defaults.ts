@@ -43,9 +43,9 @@ const DAYS = Math.floor(Number.MAX_SAFE_INTEGER / 86_400_000); // Day counts sta
  */
 const unlimited = new Set([
   "queryContract.conversationBytes", "queryContract.conversationTokens",
-  "retrieval.maxResults", "retrieval.candidatesPerLane",
+  "retrieval.maxResults", "retrieval.candidatesPerLane", "retrieval.maxConcurrentJudgments",
   "memoryWhisperer.maxTrackedSessions", "memoryWhisperer.maxRunsPerSession",
-  "memoryWhisperer.maxJudgeCandidates", "memoryWhisperer.maxFinalists",
+  "memoryWhisperer.maxJudgeCandidates", "memoryWhisperer.maxConcurrentJudgments", "memoryWhisperer.maxFinalists",
   "memoryWhisperer.defaultMaxHints", "memoryWhisperer.defaultCooldownTurns",
   "memoryWhisperer.maxInjectedChars", "memoryWhisperer.maxTopics",
   "memoryWhisperer.minJudgeBudgetMs", "memoryWhisperer.renderReserveMs",
@@ -63,12 +63,13 @@ const unlimited = new Set([
   "manager.watchRetries", "manager.maxDuplicateGroups",
   "extraction.intervalMinutes", "extraction.historyMessages", "extraction.maxBatches",
   "extraction.maxProposals", "extraction.maxFactChars", "extraction.maxQuoteChars", "extraction.maxEvidencePerProposal",
+  "extraction.validatorConcurrency",
   "responseAudit.defaultHistoryMessages", "responseAudit.defaultLookbackDays", "responseAudit.defaultMaxEpisodes",
-  "responseAudit.defaultIntervalMinutes", "responseAudit.maxSessionsPerPass",
+  "responseAudit.defaultIntervalMinutes", "responseAudit.maxSessionsPerPass", "responseAudit.episodeConcurrency",
   "responseAudit.maxSessionEvents", "responseAudit.maxSessionBytes", "responseAudit.maxEpisodeChars",
   "responseAudit.maxFollowupChars", "responseAudit.maxFollowupMessages", "responseAudit.maxFeedbackMessages",
   "responseAudit.memoryCandidateMaxDocChars", "responseAudit.memoryCandidateLimit",
-  "insideOut.defaultMaxInteractions",
+  "insideOut.defaultMaxInteractions", "insideOut.gradeConcurrency",
   "people.defaultWhispererMaxChars", "people.defaultTodosMaxOpen", "people.dossierMaxBytes", "people.slackMaxEntriesPerRun",
   "recallLedger.defaultRetentionDays", "recallLedger.maxQueueSize", "recallLedger.maxBusyRetries",
   // `0` = unlimited preview / never-expiring turn context / unlimited turn contexts (lazy cleanup, not a timer).
@@ -103,6 +104,8 @@ const ranges: Record<string, readonly [number, number]> = {
   "steward.shutdownGraceMs": [0, TIMER],
   "steward.provider.retryBaseMs": [0, TIMER],
   "sessionSync.leaseMs": [30_000, TIMER],
+  // `0` = an owed commit sync waits for every overlapping retrieval wake to settle (unbounded deferral).
+  "sessionSync.maxWakeDeferralMs": [0, TIMER],
   "startup.jitterMaxMs": [0, TIMER],
   "sqlite.hotPathBusyTimeoutMs": [0, TIMER],
 };

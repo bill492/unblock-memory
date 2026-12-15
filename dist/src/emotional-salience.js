@@ -3,6 +3,7 @@ import { DatabaseSync } from "node:sqlite";
 import { DEFAULTS } from "./defaults.js";
 import { INSIDE_OUT_EMOTIONS as EMOTIONS, MIDRANK_TIE_EPSILON, gradeSignature } from "./emotion-baselines.js";
 import { readTableColumns } from "./memory-database.js";
+import { RunningRank } from "./running-rank.js";
 export const DEFAULT_EMOTIONAL_SALIENCE_OPTIONS = {
     minSalienceScore: 0.7, minAbsoluteIntensity: 2.2, minRelativeIntensity: 1.5, relativeWeight: 0.6,
     legacyConfidence: 0.85, mixedEmotionThreshold: 0.5,
@@ -172,21 +173,9 @@ function gradeWindow(options) {
     }
     return { since: !lookbackDays ? -Infinity : until - lookbackDays * DAY_MS, until };
 }
-/** Binary search: the first index whose value is `>= value` (`strict`: `> value`). */
-function lowerBound(sorted, value, strict = false) {
-    let lo = 0, hi = sorted.length;
-    while (lo < hi) {
-        const mid = (lo + hi) >>> 1;
-        if (strict ? sorted[mid] <= value : sorted[mid] < value)
-            lo = mid + 1;
-        else
-            hi = mid;
-    }
-    return lo;
-}
 /**
  * Midrank intensity percentiles against each person's own *earlier* grades (same person, presence rubric, model and
- * intensity rubric), computed in one ordered read per group instead of one aggregate per grade. A Fenwick tree over the
+ * intensity rubric), computed in one ordered read per group instead of one aggregate per grade. A `RunningRank` over the
  * group's distinct values keeps every lookup logarithmic, so cost is O((history + grades) log history).
  */
 function personalIntensityPercentiles(db, targets, minimum) {
@@ -213,23 +202,16 @@ function personalIntensityPercentiles(db, targets, minimum) {
         });
         if (rows.length < minimum)
             continue;
-        const values = [...new Set(rows.map(row => row.value))].sort((a, b) => a - b);
-        const tree = new Array(values.length + 1).fill(0);
-        const add = (index) => { for (let i = index + 1; i <= values.length; i += i & -i)
-            tree[i] = tree[i] + 1; };
-        const prefix = (end) => { let sum = 0; for (let i = end; i > 0; i -= i & -i)
-            sum += tree[i]; return sum; };
+        const rank = new RunningRank(rows.map(row => row.value));
         let next = 0;
         for (const target of list) {
             // Strictly earlier grades only, exactly as the per-grade aggregate counted them.
             while (next < rows.length && rows[next].at < target.at)
-                add(lowerBound(values, rows[next++].value));
+                rank.add(rows[next++].value);
             if (next < minimum)
                 continue;
             // Same tie tolerance as `intensityReader`.
-            const below = prefix(lowerBound(values, target.value - MIDRANK_TIE_EPSILON));
-            const tied = prefix(lowerBound(values, target.value + MIDRANK_TIE_EPSILON, true)) - below;
-            target.percentile = (below + tied / 2) / next;
+            target.percentile = rank.percentile(target.value, MIDRANK_TIE_EPSILON);
         }
     }
 }

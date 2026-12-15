@@ -1,6 +1,7 @@
 import { DEFAULTS } from "./defaults.js";
 import { createHash, type Hash } from "node:crypto";
-import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
+import type { DatabaseSync, SQLInputValue, SQLOutputValue } from "node:sqlite";
+import { RunningRank } from "./running-rank.js";
 import { ensureSchemaUnderWriteLock, immediateTransaction, readTableColumns, readTransaction, tableExists } from "./memory-database.js";
 import { jsonHash } from "./json-hash.js";
 
@@ -849,16 +850,49 @@ export type RelativeIntensity = {
 /**
  * One-sided upper-tail intensity relative to the person's own earlier grades. Prepared once per export.
  * A stoic person's rare 2 lands near the top of their distribution even though it is only "clear" in absolute terms.
+ *
+ * Each `(person, rubric, model, intensity rubric)` history is read once, on first use, and replayed through a
+ * `RunningRank` with a forward cursor, so an export in `target_at` order costs O(N log N) instead of one aggregate scan
+ * per row. Matching keeps the original SQL semantics: `rubric`/`model` compare with `=` (a NULL never matches, so such
+ * rows have no history), `intensity_rubric` with `IS`. History is snapshotted per group, so use a fresh reader per export.
  */
 export function intensityReader(db: DatabaseSync, options: { minInteractions?: number } = {}) {
   const minimum = options.minInteractions ?? DEFAULTS.insideOut.defaultBaselineMinInteractions;
   if (!Number.isInteger(minimum) || minimum < 1) throw new Error("Invalid intensity minInteractions");
   const columns = readTableColumns(db, "inside_out");
   const available = columns.has("intensity") && columns.has("person_id");
+  const filter = `person_id=:person AND rubric=:rubric AND model=:model AND intensity_rubric IS :intensityRubric
+      AND error IS NULL AND intensity IS NOT NULL AND target_at IS NOT NULL`;
+  // Exact per-row aggregate, kept for a non-numeric `target_at` whose SQL comparison affinity the cursor cannot mirror.
   const prior = available ? db.prepare(`SELECT count(*) n,avg(intensity) mean,
       coalesce(sum(intensity<:value-${MIDRANK_TIE_EPSILON}),0) below,coalesce(sum(abs(intensity-:value)<=${MIDRANK_TIE_EPSILON}),0) tied
-    FROM inside_out WHERE person_id=:person AND rubric=:rubric AND model=:model AND intensity_rubric IS :intensityRubric
-      AND error IS NULL AND intensity IS NOT NULL AND target_at IS NOT NULL AND target_at<:at`) : undefined;
+    FROM inside_out WHERE ${filter} AND target_at<:at`) : undefined;
+  const history = available
+    ? db.prepare(`SELECT target_at at, intensity value FROM inside_out WHERE ${filter} ORDER BY target_at`) : undefined;
+  type Group = { rows: { at: number; value: number }[]; rank: RunningRank; next: number; at: number };
+  const groups = new Map<string, Group>();
+  const priorStats = (params: { person: SQLInputValue; rubric: SQLInputValue; model: SQLInputValue;
+    intensityRubric: SQLInputValue }, at: SQLInputValue, value: number) => {
+    if (typeof at !== "number" || !Number.isFinite(at)) {
+      const stats = prior!.get({ ...params, at, value })!;
+      const count = Number(stats.n);
+      return { count, mean: count ? Number(stats.mean) : null, below: Number(stats.below), tied: Number(stats.tied) };
+    }
+    const key = JSON.stringify([params.person, params.rubric, params.model, params.intensityRubric]
+      .map(part => part === null ? null : [typeof part, String(part)]));
+    let group = groups.get(key);
+    if (!group) {
+      // Non-numeric times sort after every number in SQL and are never `< at` for a numeric `at`.
+      const rows = history!.all(params).flatMap(row => typeof row.at === "number" && typeof row.value === "number" &&
+        Number.isFinite(row.at) && Number.isFinite(row.value) ? [{ at: row.at, value: row.value }] : []);
+      groups.set(key, group = { rows, rank: new RunningRank(rows.map(row => row.value)), next: 0, at: -Infinity });
+    }
+    if (at < group.at) { group.rank.reset(); group.next = 0; }
+    group.at = at;
+    while (group.next < group.rows.length && group.rows[group.next]!.at < at) group.rank.add(group.rows[group.next++]!.value);
+    const { below, tied } = group.rank.midrank(value, MIDRANK_TIE_EPSILON);
+    return { count: group.rank.count, mean: group.rank.mean, below, tied };
+  };
   return (row: Row): RelativeIntensity => {
     const value = typeof row.intensity === "number" && Number.isFinite(row.intensity) ? row.intensity : null;
     const result: RelativeIntensity = { version: INTENSITY_VERSION, status: "ok", absoluteIntensity: value, count: 0,
@@ -867,12 +901,13 @@ export function intensityReader(db: DatabaseSync, options: { minInteractions?: n
     if (value === null) return { ...result, status: "unknown_intensity" };
     if (row.person_id === null || row.person_id === undefined) return { ...result, status: "unlinked_person" };
     if (row.target_at === null || row.target_at === undefined) return { ...result, status: "missing_time" };
-    const stats = prior!.get({ person: row.person_id, rubric: row.rubric ?? null, model: row.model ?? null,
-      intensityRubric: row.intensity_rubric ?? null, at: row.target_at, value })!;
-    const count = Number(stats.n), average = count ? Number(stats.mean) : null;
+    const stats = priorStats({ person: row.person_id as SQLInputValue, rubric: (row.rubric ?? null) as SQLInputValue,
+      model: (row.model ?? null) as SQLInputValue, intensityRubric: (row.intensity_rubric ?? null) as SQLInputValue },
+    row.target_at as SQLInputValue, value);
+    const { count, mean: average } = stats;
     if (count < minimum) return { ...result, status: "insufficient_history", count, intensityMean: average };
     return { ...result, count, intensityMean: average,
-      intensityPercentile: (Number(stats.below) + Number(stats.tied) / 2) / count,
+      intensityPercentile: (stats.below + stats.tied / 2) / count,
       intensitySpike: Math.max(0, value - average!) };
   };
 }

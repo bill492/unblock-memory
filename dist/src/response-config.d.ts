@@ -33,6 +33,8 @@ export type ResponseAuditConfig = {
     maxSessionsPerPass: number;
     intervalMinutes: number;
     deadlineMs?: number;
+    /** Episodes judged concurrently within one session; 1 = serial, 0 = unlimited. Never part of a cohort or revision. */
+    episodeConcurrency?: number;
     memoryCorpora: string[];
 } & Partial<typeof episodeLimits & typeof memoryLimits>;
 export declare function responseEpisodeLimits(config: Partial<typeof episodeLimits>): {

@@ -399,7 +399,6 @@ async function reviewSource(
   retryPass?: { retryIds: Set<string>; retryCutoff: number },
 ): Promise<void> {
   const { apiKey, config, rubric, signal, retry, sessionId: scopedSessionId, result, statements, work, claim } = context;
-  const budgetExhausted = () => exhausted(config, result);
   signal?.throwIfAborted();
   const prior = statements.checkpoint.get(reader.source, rubric);
   const knownSessionId = reader.sessionId ?? prior?.session_id;
@@ -444,26 +443,26 @@ async function reviewSource(
     if (retired === null) return unavailable("stale");
     context.rewrote ||= retired > 0;
   }
-  for (;;) {
+  // `gradeConcurrency` bounds overlapping decision-model calls; `1` keeps the serial order exactly (a slot frees, and its
+  // fenced save lands, before the next interaction is even pulled). Interactions are always pulled sequentially, the budget
+  // counts in-flight grades at dispatch, and every exit drains in-flight grades so none saves after this review returns.
+  const limit = config.insideOut.gradeConcurrency ?? DEFAULTS.insideOut.gradeConcurrency;
+  const inFlight = new Set<Promise<void>>();
+  // A sibling failure or stale save cancels the remaining in-flight grades; the caller's signal still aborts everything.
+  const halt = limit === 1 ? undefined : new AbortController();
+  const gradeSignal = halt ? (signal ? AbortSignal.any([signal, halt.signal]) : halt.signal) : signal;
+  let failure: { error: unknown } | undefined, stale = false;
+  const halted = () => failure !== undefined || stale;
+  const settleOne = () => Promise.race(inFlight);
+  const drain = async () => { while (inFlight.size) await settleOne(); };
+  /** Throws a sibling failure, or reports whether a sibling found the snapshot stale. */
+  const stopped = () => { if (failure) throw failure.error; return stale; };
+  const max = config.insideOut.maxInteractions;
+  const reserved = () => max > 0 && result.reviewed + result.failed + inFlight.size >= max;
+  const grade = async (interaction: InsideOutInteraction, inputHash: string) => {
+    const { probabilities, intensity, error, model } = await gradeInteraction(interaction, { apiKey, config, signal: gradeSignal });
     signal?.throwIfAborted();
-    const next = await transcriptReader.request({ op: "next_interaction" });
-    if (next.kind !== "interaction") throw new Error("Invalid Inside Out interaction response");
-    result.cached += next.cached;
-    const interaction = next.value;
-    if (!interaction) break;
-    if (budgetExhausted()) return;
-    if (!current()) return unavailable("stale");
-    // Recheck retry eligibility immediately before inference so purged grades are never re-sent to the decision model.
-    if (retryPass && !statements.retryable.get(interaction.id, rubric, ...retryableGradeArgs(retry, retryPass.retryCutoff, config.insideOut.maxContextTokens))) {
-      continue;
-    }
-    signal?.throwIfAborted();
-    if (statements.purged(sessionId, interaction.messageId)) continue;
-    // This history was retained across earlier awaits; its previous purge checks may no longer be current.
-    interaction.state.history = interaction.state.history.filter(message => !statements.purged(sessionId, message.id));
-    const inputHash = interactionInputHash(interaction);
-    const { probabilities, intensity, error, model } = await gradeInteraction(interaction, { apiKey, config, signal });
-    signal?.throwIfAborted();
+    if (halted()) return;
     // Fenced on the lease attempt: a pass that lost its lease (hot replacement, expiry) can never publish late.
     const saved = work.withFence(claim, () => {
       if (!current()) return null;
@@ -478,9 +477,52 @@ async function reviewSource(
         PURGED_GRADE,
       );
     });
-    if (saved === null) return unavailable("stale");
+    if (saved === null) { stale = true; halt?.abort(); return; }
     if (saved && Number(saved.changes) > 0) {
       if (error) result.failed++; else result.reviewed++;
+    }
+  };
+  const dispatch = (interaction: InsideOutInteraction, inputHash: string) => {
+    const task: Promise<void> = grade(interaction, inputHash).catch(error => {
+      // Cancelled siblings of an earlier failure or stale save are not failures of their own.
+      if (!halted()) { failure = { error }; halt?.abort(error); }
+    }).finally(() => inFlight.delete(task));
+    inFlight.add(task);
+  };
+  try {
+    for (;;) {
+      while (limit > 0 && inFlight.size >= limit) await settleOne();
+      if (stopped()) return unavailable("stale");
+      signal?.throwIfAborted();
+      const next = await transcriptReader.request({ op: "next_interaction" });
+      if (next.kind !== "interaction") throw new Error("Invalid Inside Out interaction response");
+      result.cached += next.cached;
+      const interaction = next.value;
+      if (stopped()) return unavailable("stale");
+      if (!interaction) break;
+      // In-flight grades hold budget; one that saves nothing (purged, stale, superseded) returns it before this one gives up.
+      while (reserved() && inFlight.size) await settleOne();
+      if (stopped()) return unavailable("stale");
+      if (reserved()) return;
+      if (!current()) return unavailable("stale");
+      // Recheck retry eligibility immediately before inference so purged grades are never re-sent to the decision model.
+      if (retryPass && !statements.retryable.get(interaction.id, rubric, ...retryableGradeArgs(retry, retryPass.retryCutoff, config.insideOut.maxContextTokens))) {
+        continue;
+      }
+      signal?.throwIfAborted();
+      if (statements.purged(sessionId, interaction.messageId)) continue;
+      // This history was retained across earlier awaits; its previous purge checks may no longer be current.
+      interaction.state.history = interaction.state.history.filter(message => !statements.purged(sessionId, message.id));
+      dispatch(interaction, interactionInputHash(interaction));
+    }
+    await drain();
+    if (stopped()) return unavailable("stale");
+  } finally {
+    if (inFlight.size) {
+      // An early exit (abort, reader failure) cancels and settles in-flight grades so none saves after this review.
+      failure ??= { error: new Error("Inside Out source review stopped") };
+      halt?.abort();
+      await drain();
     }
   }
   // Only exhausted snapshots advance: partial passes resume using the existing per-interaction cache.

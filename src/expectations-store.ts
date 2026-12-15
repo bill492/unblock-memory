@@ -62,6 +62,9 @@ export function conversationAudienceKey(chatType: "channel" | "group", provider:
   return parts.every(Boolean) ? `${chatType}:${parts.join(":")}` : undefined;
 }
 
+/** Brightness looks up resolved expectations by their explicit `evidence.sourcePath` link. Additive on existing stores. */
+const RESOLVED_SOURCE_INDEX = "idx_expectations_agent_resolved_source";
+
 export const EXPECTATIONS_SCHEMA = `CREATE TABLE IF NOT EXISTS expectations (
   id TEXT PRIMARY KEY,
   agent_id TEXT NOT NULL,
@@ -92,7 +95,9 @@ export const EXPECTATIONS_SCHEMA = `CREATE TABLE IF NOT EXISTS expectations (
 CREATE INDEX IF NOT EXISTS idx_expectations_agent_status_due ON expectations(agent_id, status, due_at_ms);
 CREATE INDEX IF NOT EXISTS idx_expectations_agent_audience ON expectations(agent_id, status, audience_key);
 CREATE INDEX IF NOT EXISTS idx_expectations_agent_channel ON expectations(agent_id, status, channel);
-CREATE INDEX IF NOT EXISTS idx_expectations_agent_person ON expectations(agent_id, status, subject_person_id);`;
+CREATE INDEX IF NOT EXISTS idx_expectations_agent_person ON expectations(agent_id, status, subject_person_id);
+CREATE INDEX IF NOT EXISTS ${RESOLVED_SOURCE_INDEX} ON expectations(agent_id, json_extract(evidence_json, '$.sourcePath'))
+  WHERE status != 'open';`;
 
 export type ExpectationTriggerSpec = {
   channels?: string[]; personIds?: string[]; senderIds?: string[]; keywords?: string[]; dueLeadMs?: number;
@@ -357,7 +362,8 @@ export function ensureExpectationsSchema(db: DatabaseSync): void {
   const ready = () => {
     const version = db.prepare("SELECT version FROM memory_schema WHERE component=?").get(EXPECTATIONS_COMPONENT)?.version;
     if (version !== undefined && version !== EXPECTATIONS_SCHEMA_VERSION) throw new Error("Unsupported expectations schema version");
-    return version === EXPECTATIONS_SCHEMA_VERSION && columnExists(db, TABLE, "revision");
+    return version === EXPECTATIONS_SCHEMA_VERSION && columnExists(db, TABLE, "revision") &&
+      db.prepare("SELECT 1 FROM sqlite_master WHERE type='index' AND name=?").get(RESOLVED_SOURCE_INDEX) !== undefined;
   };
   ensureSchemaUnderWriteLock(db, ready, () => {
     db.exec(EXPECTATIONS_SCHEMA);

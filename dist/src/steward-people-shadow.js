@@ -9,7 +9,7 @@ import { blurbSentenceSpans, dossierAssertions, withPeopleArtifacts } from "./pe
 import { manifestRevision, LEARNING_RECEIPT_SCHEMA, PeopleLearningStore } from "./people-learning-store.js";
 import { isDossierVerifiedInTransaction, PeopleStore, peopleStoreOptions, recordDossierVerificationInTransaction, writeDossierInTransaction } from "./people-database.js";
 import { isAnalysisApproved } from "./people-learning-config.js";
-import { tableExists, withReadOnlyMemoryDb } from "./memory-database.js";
+import { inTransaction, tableExists, withReadOnlyMemoryDb } from "./memory-database.js";
 import { startWorkHeartbeat, WorkFenceLostError } from "./work-store.js";
 // Steward People Learning: adjudicates immutable People Learning manifest assertions.
 //
@@ -223,8 +223,51 @@ function insideRoot(root, target) {
     const path = relative(root, target);
     return path !== "" && !path.startsWith("..") && !isAbsolute(path);
 }
-/** Reads one approved export, enforcing location, integrity and account/person fences. */
-function readApprovedExport(exportRoot, session, person, maxExportBytes) {
+/** Export cache bounds: tasks run person by person, so a small recent window keeps each person's re-reads warm. */
+const EXPORT_CACHE_MAX_ENTRIES = 16;
+const EXPORT_CACHE_MAX_BYTES = 32 * 1024 * 1024;
+/**
+ * Verified export contents for one pass, keyed by location and content revision. Exports are content-addressed and
+ * immutable while a pass runs, so a hit skips the re-read and re-hash; only successful reads are cached, and the
+ * per-person account fence (like the live pause check) is still applied on every use. A least-recently-used bound
+ * (entries and on-disk bytes) keeps a whole pass from holding every export it touched; an export larger than the byte
+ * budget is never cached.
+ */
+class ExportCache {
+    #entries = new Map();
+    #bytes = 0;
+    get(key) {
+        const entry = this.#entries.get(key);
+        if (!entry)
+            return undefined;
+        this.#entries.delete(key);
+        this.#entries.set(key, entry);
+        return entry.value;
+    }
+    set(key, value, bytes) {
+        const previous = this.#entries.get(key);
+        if (previous) {
+            this.#entries.delete(key);
+            this.#bytes -= previous.bytes;
+        }
+        if (bytes > EXPORT_CACHE_MAX_BYTES)
+            return;
+        this.#entries.set(key, { value, bytes });
+        this.#bytes += bytes;
+        for (const [oldest, entry] of this.#entries) {
+            if (this.#entries.size <= EXPORT_CACHE_MAX_ENTRIES && this.#bytes <= EXPORT_CACHE_MAX_BYTES)
+                break;
+            this.#entries.delete(oldest);
+            this.#bytes -= entry.bytes;
+        }
+    }
+}
+/** Reads one export, enforcing location, size and integrity fences. */
+function readVerifiedExport(exportRoot, session, maxExportBytes, cache) {
+    const key = cache && JSON.stringify([exportRoot, session.file, session.revision, session.sessionId, maxExportBytes]);
+    const cached = key === undefined ? undefined : cache.get(key);
+    if (cached)
+        return cached;
     try {
         const root = realpathSync(exportRoot);
         const stat = lstatSync(session.file, { throwIfNoEntry: false });
@@ -236,16 +279,25 @@ function readApprovedExport(exportRoot, session, person, maxExportBytes) {
         const value = record(JSON.parse(readFileSync(real, "utf8")));
         if (!value || jsonHash(value) !== session.revision || value.sessionId !== session.sessionId)
             return undefined;
-        const provider = nonBlank(value.provider), accountId = nonBlank(value.accountId);
-        if (!provider || !accountId)
-            return undefined;
-        if (!person.identities.some(identity => identity.provider === provider && identity.accountScope === accountId))
-            return undefined;
+        if (key !== undefined)
+            cache.set(key, value, stat.size);
         return value;
     }
     catch {
         return undefined;
     }
+}
+/** Reads one approved export, enforcing location, integrity and account/person fences. */
+function readApprovedExport(exportRoot, session, person, maxExportBytes, cache) {
+    const value = readVerifiedExport(exportRoot, session, maxExportBytes, cache);
+    if (!value)
+        return undefined;
+    const provider = nonBlank(value.provider), accountId = nonBlank(value.accountId);
+    if (!provider || !accountId)
+        return undefined;
+    if (!person.identities.some(identity => identity.provider === provider && identity.accountScope === accountId))
+        return undefined;
+    return value;
 }
 /** `max <= 0` = unlimited. */
 function clip(text, max) {
@@ -273,7 +325,7 @@ function mintPersonPacket(manifest, personId, options) {
     };
     for (const sessionId of person.sessionIds) {
         const session = sessionsById.get(sessionId);
-        const exported = session ? readApprovedExport(options.exportRoot, session, person, maxExportBytes) : undefined;
+        const exported = session ? readApprovedExport(options.exportRoot, session, person, maxExportBytes, options.exportCache) : undefined;
         if (!exported || !Array.isArray(exported.messages)) {
             packet.unreadableSessionIds.push(sessionId);
             continue;
@@ -1281,7 +1333,7 @@ async function runAssertionTask(ctx, task) {
         settle(ctx, task.scope, commit(workStore, claim, publish), "resumed", "failed", claim, countPublished);
         return "next";
     }
-    const evidence = mintPersonPacket(task.manifest, task.assertion.personId, { exportRoot: ctx.exportRoot,
+    const evidence = mintPersonPacket(task.manifest, task.assertion.personId, { exportRoot: ctx.exportRoot, exportCache: ctx.exportCache,
         maxHandles: options.maxHandles, maxExcerptChars: options.maxExcerptChars, maxExportBytes: options.maxExportBytes }).evidence;
     const minted = new Map(evidence.map(e => [e.handle, e]));
     const coordinates = evidence.map(({ text: _text, signal: _signal, ...rest }) => rest);
@@ -1356,7 +1408,7 @@ async function runInteractionTask(ctx, task) {
         return "next";
     }
     const packet = mintPersonPacket(task.manifest, task.personId, {
-        exportRoot: ctx.exportRoot, maxHandles: options.maxInteractionHandles,
+        exportRoot: ctx.exportRoot, exportCache: ctx.exportCache, maxHandles: options.maxInteractionHandles,
         maxExcerptChars: options.maxExcerptChars, maxExportBytes: options.maxExportBytes
     });
     if (options.includeResponseAudit !== false) {
@@ -1466,16 +1518,18 @@ export async function runPeopleShadowPass(options) {
     if (!collected)
         return result;
     const { tasks, learnTasks, manifestsById } = collected;
-    for (const task of tasks) {
-        options.workStore.enqueue({ kind: PEOPLE_SHADOW_KIND, scope: task.scope, mode: "item",
-            inputRevision: task.revision, recipeHash: recipe });
-        result.enqueued += 1;
-    }
-    for (const task of learnTasks) {
-        options.workStore.enqueue({ kind: PEOPLE_INTERACTIONS_KIND, scope: task.scope, mode: "item",
-            inputRevision: task.inputRevision, recipeHash: interactionRecipe });
-        result.enqueued += 1;
-    }
+    // One write transaction (one WAL commit) for the whole batch instead of one per task.
+    inTransaction(options.workStore.db, () => {
+        for (const task of tasks) {
+            options.workStore.enqueue({ kind: PEOPLE_SHADOW_KIND, scope: task.scope, mode: "item",
+                inputRevision: task.revision, recipeHash: recipe });
+        }
+        for (const task of learnTasks) {
+            options.workStore.enqueue({ kind: PEOPLE_INTERACTIONS_KIND, scope: task.scope, mode: "item",
+                inputRevision: task.inputRevision, recipeHash: interactionRecipe });
+        }
+    });
+    result.enqueued += tasks.length + learnTasks.length;
     // Publish mode only: a People store on the same file validates edits with the store's exact dossier rules.
     const people = publishing ? new PeopleStore(options.dbPath, peopleStoreOptions(options.inventoryContext?.config?.people)) : undefined;
     try {
@@ -1485,7 +1539,7 @@ export async function runPeopleShadowPass(options) {
             maxItems: options.maxItems && options.maxItems > 0 ? options.maxItems : Number.POSITIVE_INFINITY,
             minConfidence: options.minConfidence ?? "medium",
             bootstrap: publishing && options.inventoryContext?.bootstrapDossiers === true,
-            people,
+            people, exportCache: new ExportCache(),
         };
         let stopped = false;
         for (const task of tasks) {

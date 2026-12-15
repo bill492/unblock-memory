@@ -87,7 +87,14 @@ test("plain Node loads the store without OpenClaw and registers schema v1 with t
     const indexes = db.prepare("SELECT name FROM sqlite_schema WHERE type='index' AND tbl_name='expectations' AND name LIKE 'idx_%' ORDER BY name")
       .all().map(row => row.name);
     assert.deepEqual(indexes, ["idx_expectations_agent_audience", "idx_expectations_agent_channel", "idx_expectations_agent_person",
-      "idx_expectations_agent_status_due"]);
+      "idx_expectations_agent_resolved_source", "idx_expectations_agent_status_due"]);
+    db.exec("DROP INDEX idx_expectations_agent_resolved_source");
+    new ExpectationsStore(db).close(); // An existing v1 store picks up the additive Brightness index.
+    const plan = db.prepare(`EXPLAIN QUERY PLAN SELECT json_extract(evidence_json,'$.sourcePath') AS source_path, surprise_score
+      FROM expectations WHERE agent_id=? AND status!='open' AND resolved_at_ms BETWEEN ? AND ?
+        AND surprise_score>=0.5 AND json_extract(evidence_json,'$.sourcePath') IN (?,?)`)
+      .all("main", 0, 1, "a.md", "b.md").map(row => String(row.detail)).join("\n");
+    assert.match(plan, /idx_expectations_agent_resolved_source/, plan);
     const columns = db.prepare("PRAGMA table_info(expectations)").all().map(row => row.name);
     assert.deepEqual(columns, ["id", "agent_id", "dedup_key", "kind", "source_kind", "source_ref", "audience_key", "chat_type",
       "subject_person_id", "subject_label", "channel", "summary", "expected_state", "due_at_ms", "trigger_spec_json", "evidence_json",

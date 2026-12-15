@@ -209,8 +209,17 @@ async function auditSession(ctx, session, isTracked, candidate) {
         coverage.outsideLookback += snapshot.episodes.length - episodes.length;
         store?.observe(cohort, session, snapshot.episodes);
         store?.checkpointSave(cohort, session, snapshot.revision, snapshot.coverage);
-        // Oldest first within a session; new data cannot forever starve its existing backlog.
+        // Oldest first within a session; new data cannot forever starve its existing backlog. Up to `episodeConcurrency`
+        // episodes are judged at once (1 = serial); the episode budget is spent at dispatch, so the cap stays exact.
+        const limit = config.responseAudit.episodeConcurrency ?? DEFAULTS.responseAudit.episodeConcurrency;
+        const running = new Set();
+        let stale = false, failure;
         for (const e of episodes) {
+            while (running.size && running.size >= (limit || Infinity))
+                await Promise.race(running);
+            // A snapshot race leaves this session's remaining episodes for its next scan.
+            if (stale || failure)
+                break;
             signal.throwIfAborted();
             if (options.dryRun)
                 continue;
@@ -223,13 +232,16 @@ async function auditSession(ctx, session, isTracked, candidate) {
                 continue;
             }
             coverage.attempted++;
-            const outcome = await attemptAdmittedEpisode({
+            const attempt = attemptAdmittedEpisode({
                 store: store, reader, people, cohort, session, revision: snapshot.revision, options, apiKey: apiKey, signal, coverage,
-            }, e);
-            // A snapshot race leaves this session's remaining episodes for its next scan.
-            if (outcome === "stale")
-                break;
+            }, e).then(outcome => { stale ||= outcome === "stale"; }, (error) => { failure ??= { error }; })
+                .finally(() => running.delete(attempt));
+            running.add(attempt);
         }
+        // Every dispatched episode settles (saved, refunded or failed) before the session moves on or the audit unwinds.
+        await Promise.all(running);
+        if (failure)
+            throw failure.error;
         // Let stop/cancellation handlers run between bounded synchronous session reads.
         await setImmediate();
     }
@@ -295,6 +307,10 @@ async function attemptAdmittedEpisode(run, e) {
         coverage.failed++;
         return "failed";
     }
+    finally {
+        // The attempt is over (saved, stale, failed or refunded): drop its in-flight stage scope.
+        store.releaseScope(cohort, e);
+    }
 }
 function addCoverage(target, delta) {
     for (const key of Object.keys(delta))
@@ -318,7 +334,7 @@ async function assessMemoryOpportunity(store, cohort, e, feedback, options, para
             usage.stageCacheHits++;
         else {
             judged = await runStageAttempt({
-                begin: () => { store.stageBegin([memoryKey], Date.now()); usage.stageAttempts++; },
+                begin: () => { store.stageBegin([memoryKey], Date.now(), { cohort, e }); usage.stageAttempts++; },
                 settle: () => store.stageSettled([memoryKey]),
                 signal: params.signal,
             }, () => abortable(judgeMemoryOpportunity(e, candidates, params), params.signal));

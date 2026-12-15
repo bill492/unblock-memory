@@ -3,13 +3,14 @@ import { mkdir, readFile, stat, unlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { createStore, type QMDStore } from "@unblocklabs/qmd";
 import { purgeQmdStore } from "../src/qmd-purge-worker.js";
 import { purgeWithDebt, QmdMemoryManager, readPurgeDebt, recordPurgeDebt, updateOwingPurge } from "../src/manager.js";
 import { MEMORY_DATABASE } from "../src/memory-database.js";
 import { EXTRACTED_COLLECTION, syncExtractedIndex } from "../src/extraction-index.js";
 import type { ExtractedRecord } from "../src/extraction-store.js";
-import { resolveSessionSource } from "../src/sources.js";
+import { resolveSessionSource, resolveSource } from "../src/sources.js";
 import { createAgentDatabase, insertSession } from "./helpers/session-database.js";
 import { tempDir, type AfterContext } from "./helpers/temp-dir.js";
 
@@ -91,6 +92,94 @@ test("busy WAL keeps durable purge debt; it survives a reopen and clears only af
     assert.equal(readPurgeDebt(reopened.internal.db), undefined, "verified (no-op) cleanup clears the debt");
   } finally {
     await reopened.close();
+  }
+});
+
+/** A native (non-factory) manager over one file corpus, already synced, plus peer QMD connections on its index. */
+async function nativeFileManager(t: AfterContext, marker: string) {
+  const root = await tempDir(t, "unblock-memory-sync-purge-");
+  const sourceDir = join(root, "memory");
+  await mkdir(sourceDir);
+  await writeFile(join(sourceDir, "gone.md"), `${marker}\n`);
+  await writeFile(join(sourceDir, "kept.md"), "kept content\n");
+  const source = resolveSource(sourceDir, "**/*.md", "memory");
+  const dbPath = join(root, "index.sqlite");
+  const manager = new QmdMemoryManager({ dbPath, workspaceDir: root, sources: [source], embeddings: false });
+  await manager.sync();
+  const peers: QMDStore[] = [];
+  const peer = async () => {
+    const store = await createStore({ dbPath, config: { collections: { [source.collection]: { path: source.root, pattern: source.pattern } } } });
+    peers.push(store);
+    return store;
+  };
+  const close = async () => { await manager.close(); for (const store of peers) await store.close(); };
+  return { dbPath, sourceDir, manager, peer, close };
+}
+
+test("a #sync purge whose WAL a concurrent reader briefly pins retries instead of failing the sync", async (t) => {
+  const marker = "syncpurgebusyretrymarker";
+  const { dbPath, sourceDir, manager, peer, close } = await nativeFileManager(t, marker);
+  try {
+    const reader = await peer(), probe = await peer();
+    await unlink(join(sourceDir, "gone.md"));
+    const release = holdReader(reader);
+    // The busy attempt marks its retained debt compacted; the reader leaves only after that first failure.
+    const busyAttempt = () => probe.internal.db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'unblock_memory_purge_debt'").get() !== undefined
+      && probe.internal.db.prepare("SELECT 1 FROM unblock_memory_purge_debt WHERE compacted = 1").get() !== undefined;
+    let settled = false, released = false;
+    const watcher = (async () => {
+      while (!settled && !busyAttempt()) await delay(5);
+      release();
+      released = !settled;
+    })();
+    try { await manager.sync(); } finally { settled = true; await watcher; }
+    assert.equal(released, true, "the first purge attempt hit the pinned WAL while the sync was still running");
+    assert.equal(readPurgeDebt(probe.internal.db), undefined, "the bounded retry certified the purge");
+    assert.equal(await markerIn(dbPath, marker), false);
+  } finally {
+    await close();
+  }
+});
+
+test("a #sync purge still busy after its bounded retries fails closed and keeps its exact debt", async (t) => {
+  const marker = "syncpurgestillbusymarker";
+  const { dbPath, sourceDir, manager, peer, close } = await nativeFileManager(t, marker);
+  try {
+    const reader = await peer(), probe = await peer();
+    await unlink(join(sourceDir, "gone.md"));
+    const release = holdReader(reader);
+    const started = performance.now();
+    try {
+      await assert.rejects(manager.sync(), /wal_checkpoint_busy/u);
+      assert.ok(performance.now() - started >= 150, "both short retries waited before the sync failed");
+      assert.equal(readPurgeDebt(probe.internal.db)?.mode, "removed", "the uncertified deletion keeps its debt");
+    } finally {
+      release();
+    }
+    await manager.sync();
+    assert.equal(readPurgeDebt(probe.internal.db), undefined, "the next sync certifies the retained debt");
+    assert.equal(await markerIn(dbPath, marker), false);
+  } finally {
+    await close();
+  }
+});
+
+test("a #sync whose store.update() fails still runs the owed purge in finally", async (t) => {
+  const { sourceDir, manager, peer, close } = await nativeFileManager(t, "syncfailedupdatemarker");
+  try {
+    const probe = await peer();
+    await unlink(join(sourceDir, "gone.md"));
+    await writeFile(join(sourceDir, "added.md"), "added content\n");
+    probe.internal.db.exec(`CREATE TRIGGER fail_index_write BEFORE INSERT ON documents
+      BEGIN SELECT RAISE(ABORT, 'index write failed'); END`);
+    try {
+      await assert.rejects(manager.sync(), /index write failed/u);
+    } finally {
+      probe.internal.db.exec("DROP TRIGGER fail_index_write");
+    }
+    assert.equal(readPurgeDebt(probe.internal.db), undefined, "the failed update's removed debt was purged and certified");
+  } finally {
+    await close();
   }
 });
 

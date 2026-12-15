@@ -22,11 +22,13 @@ function incompleteStageExists(nonMemory) {
 }
 const INCOMPLETE_STAGE = incompleteStageExists(false);
 const INCOMPLETE_NON_MEMORY_STAGE = incompleteStageExists(true);
+const inFlightScope = (cohort, e) => JSON.stringify([cohort, e.id, e.inputHash]);
 /** Operator-only tables: not a memory corpus and never injected into agent prompts. */
 export class ResponseAuditStore {
     #db;
     #owned;
-    #inFlight = new Set();
+    /** Begun-but-unsettled stage keys per episode attempt: concurrent episodes refund only their own on cancellation. */
+    #inFlight = new Map();
     #lease;
     #leaseClockOffset = 0;
     reviews;
@@ -154,7 +156,7 @@ export class ResponseAuditStore {
         return row && typeof row.result === "string" ? JSON.parse(row.result) : undefined;
     }
     attempted(cohort, e, now) {
-        this.#inFlight.clear();
+        this.#inFlight.set(inFlightScope(cohort, e), new Set());
         this.#write(() => this.#db.prepare(`UPDATE response_results SET attempts=attempts+1,attempted_at=?,
       status=CASE WHEN status='ok' THEN 'ok' ELSE 'failed' END
       WHERE cohort=? AND id=? AND input_hash=?`)
@@ -173,8 +175,9 @@ export class ResponseAuditStore {
      * when it fired, in one transaction on this connection. Stages that already settled keep their attempt.
      */
     refundCancelled(cohort, e, inFlightStageKeys) {
-        const keys = inFlightStageKeys ?? [...this.#inFlight];
-        this.#inFlight.clear();
+        const scope = inFlightScope(cohort, e);
+        const keys = inFlightStageKeys ?? [...this.#inFlight.get(scope) ?? []];
+        this.#inFlight.delete(scope);
         this.#write(() => {
             this.stale(cohort, e);
             const refund = this.#db.prepare(`UPDATE response_stages SET attempts=MAX(0,attempts-1),attempted_at=NULL,status='pending'
@@ -256,7 +259,8 @@ export class ResponseAuditStore {
             }
         });
     }
-    stageBegin(keys, now) {
+    /** `episode` scopes the begun keys to that episode's attempt for `refundCancelled`; unscoped begins are not tracked. */
+    stageBegin(keys, now, episode) {
         this.#write(() => {
             for (const key of keys) {
                 const changed = this.#db.prepare(`UPDATE response_stages SET attempts=attempts+1,attempted_at=?,status='failed'
@@ -266,17 +270,30 @@ export class ResponseAuditStore {
                     throw new Error("Response stage in backoff or retry exhausted");
             }
         });
+        if (!episode)
+            return;
+        const scope = inFlightScope(episode.cohort, episode.e);
+        const inFlight = this.#inFlight.get(scope) ?? new Set();
         for (const key of keys)
-            this.#inFlight.add(key);
+            inFlight.add(key);
+        this.#inFlight.set(scope, inFlight);
+    }
+    /**
+     * Forget a finished episode attempt's in-flight stage scope, so a long pass never accumulates one per episode (and
+     * {@link stageSettled} stays proportional to the episodes still running).
+     */
+    releaseScope(cohort, e) {
+        this.#inFlight.delete(inFlightScope(cohort, e));
     }
     /** Mark begun stage attempts as settled with their own failure so cancellation will not refund them. */
     stageSettled(keys) {
-        for (const key of keys)
-            this.#inFlight.delete(key);
+        for (const inFlight of this.#inFlight.values())
+            for (const key of keys)
+                inFlight.delete(key);
     }
     stageSave(key, result, now) {
         this.#write(() => this.#db.prepare("UPDATE response_stages SET status='ok',result=?,assessed_at=? WHERE key=?").run(JSON.stringify(result), now, key));
-        this.#inFlight.delete(key);
+        this.stageSettled([key]);
     }
     retryFailed(cohort) {
         return immediateTransaction(this.#db, () => {

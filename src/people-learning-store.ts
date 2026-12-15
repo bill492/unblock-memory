@@ -19,7 +19,14 @@ export function peopleSourceRevision(db: DatabaseSync) {
     for (const table of ["people", "person_identities", "person_dossiers", "person_dossier_changes", "person_dossier_verification"]) {
       digest.update(`\n${table}:`);
       if (!tableExists(db, table)) continue;
-      for (const row of db.prepare(`SELECT * FROM ${table} ORDER BY rowid`).iterate()) digest.update(JSON.stringify(row) + "\n");
+      // person_dossier_changes is append-only, so its row count, highest rowid and rowid sum identify every committed
+      // change without rehashing the full before/after dossier JSON of the entire history on each check (the sum still
+      // moves if a delete + insert ever reused rowids under the same count and maximum).
+      const rows = table === "person_dossier_changes"
+        ? [db.prepare("SELECT COUNT(*) AS count, COALESCE(MAX(rowid), 0) AS max_rowid, COALESCE(SUM(rowid), 0) AS sum_rowid "
+          + "FROM person_dossier_changes").get()]
+        : db.prepare(`SELECT * FROM ${table} ORDER BY rowid`).iterate();
+      for (const row of rows) digest.update(JSON.stringify(row) + "\n");
     }
     return digest.digest("hex");
   } finally { if (snapshot) db.exec("ROLLBACK"); }

@@ -27,7 +27,7 @@ export function resolveResponseAudit(value, corpora) {
         historyMessages: DEFAULTS.responseAudit.defaultHistoryMessages, lookbackDays: DEFAULTS.responseAudit.defaultLookbackDays,
         maxEpisodes: DEFAULTS.responseAudit.defaultMaxEpisodes, maxSessionsPerPass: DEFAULTS.responseAudit.maxSessionsPerPass,
         intervalMinutes: DEFAULTS.responseAudit.defaultIntervalMinutes, deadlineMs: DEFAULTS.responseAudit.deadlineMs,
-        memoryCorpora: [], ...episodeLimits, ...memoryLimits };
+        episodeConcurrency: DEFAULTS.responseAudit.episodeConcurrency, memoryCorpora: [], ...episodeLimits, ...memoryLimits };
     if (value === undefined)
         return defaults;
     if (!value || typeof value !== "object" || Array.isArray(value))
@@ -69,7 +69,8 @@ export function resolveResponseAudit(value, corpora) {
     };
     return { enabled, sentimentEnabled, senderIds, chatTypes, memoryCorpora, historyMessages: integer("historyMessages"),
         lookbackDays: integer("lookbackDays"), maxEpisodes: integer("maxEpisodes"), maxSessionsPerPass: integer("maxSessionsPerPass"),
-        intervalMinutes: integer("intervalMinutes"), deadlineMs: integer("deadlineMs"), maxSessionEvents: integer("maxSessionEvents"), maxSessionBytes: integer("maxSessionBytes"),
+        intervalMinutes: integer("intervalMinutes"), deadlineMs: integer("deadlineMs"),
+        episodeConcurrency: integer("episodeConcurrency"), maxSessionEvents: integer("maxSessionEvents"), maxSessionBytes: integer("maxSessionBytes"),
         maxEpisodeChars: integer("maxEpisodeChars"), maxFollowupChars: integer("maxFollowupChars"),
         maxFollowupMessages: integer("maxFollowupMessages"), maxFeedbackMessages: integer("maxFeedbackMessages"),
         memoryCandidateMaxDocChars: integer("memoryCandidateMaxDocChars"), memoryCandidateLimit: integer("memoryCandidateLimit") };

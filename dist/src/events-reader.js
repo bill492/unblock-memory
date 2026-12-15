@@ -91,25 +91,31 @@ function effectiveType(type, kind, key) {
     return hints.includes("direct") ? "direct" : hints.find(hint => hint != null) ?? null;
 }
 const trimmed = (value) => typeof value === "string" ? value.trim() || undefined : undefined;
+/** Opens the read snapshot and installs the host-owned SQL functions; returns why the schema is unusable, if it is. */
+function beginSnapshot(input, db) {
+    db.exec("PRAGMA query_only=ON; PRAGMA busy_timeout=" + DEFAULTS.sqlite.readerBusyTimeoutMs + "; BEGIN");
+    const version = db.prepare("PRAGMA user_version").get()?.user_version;
+    if (typeof version !== "number" || version < 17)
+        return { status: "unavailable", reason: "schema_unsupported" };
+    assertAgentTranscriptIdentity(db, input.databaseAgentId ?? input.agentId, version);
+    db.function("event_chat_type", { deterministic: true }, effectiveType);
+    db.function("event_interactive", { deterministic: true }, (key, hook, createdVia, heartbeatBase) => {
+        const sessionKey = typeof key === "string" ? key : "";
+        return Number(hook === null && !isStandaloneAutomationSession(sessionKey, createdVia, heartbeatBase)
+            && !/^agent:[^:]+:(?:(?:hooks?|acp|acp-bridge|node):|node-)/iu.test(sessionKey));
+    });
+    db.function("event_incognito", { deterministic: true }, key => Number(isIncognitoSessionKey(typeof key === "string" ? key : undefined)));
+    db.function("event_contains", { deterministic: true }, (value, needle) => Number(typeof value === "string" && typeof needle === "string" && redactText(value).toLowerCase().includes(needle.toLowerCase())));
+    db.function("event_visible", { deterministic: true }, (key, requester) => Number(typeof key === "string" && (input.sessionVisible?.({ key, requesterKey: trimmed(requester) }) ?? true)));
+}
 function snapshot(input, read) {
     try {
         const env_1 = { stack: [], error: void 0, hasError: false };
         try {
             const db = __addDisposableResource(env_1, new DatabaseSync(input.databasePath, { readOnly: true }), false);
-            db.exec("PRAGMA query_only=ON; PRAGMA busy_timeout=" + DEFAULTS.sqlite.readerBusyTimeoutMs + "; BEGIN");
-            const version = db.prepare("PRAGMA user_version").get()?.user_version;
-            if (typeof version !== "number" || version < 17)
-                return { status: "unavailable", reason: "schema_unsupported" };
-            assertAgentTranscriptIdentity(db, input.databaseAgentId ?? input.agentId, version);
-            db.function("event_chat_type", { deterministic: true }, effectiveType);
-            db.function("event_interactive", { deterministic: true }, (key, hook, createdVia, heartbeatBase) => {
-                const sessionKey = typeof key === "string" ? key : "";
-                return Number(hook === null && !isStandaloneAutomationSession(sessionKey, createdVia, heartbeatBase)
-                    && !/^agent:[^:]+:(?:(?:hooks?|acp|acp-bridge|node):|node-)/iu.test(sessionKey));
-            });
-            db.function("event_incognito", { deterministic: true }, key => Number(isIncognitoSessionKey(typeof key === "string" ? key : undefined)));
-            db.function("event_contains", { deterministic: true }, (value, needle) => Number(typeof value === "string" && typeof needle === "string" && redactText(value).toLowerCase().includes(needle.toLowerCase())));
-            db.function("event_visible", { deterministic: true }, (key, requester) => Number(typeof key === "string" && (input.sessionVisible?.({ key, requesterKey: trimmed(requester) }) ?? true)));
+            const unavailable = beginSnapshot(input, db);
+            if (unavailable)
+                return unavailable;
             const result = read(db, inspectTranscriptColumns(db));
             db.exec("COMMIT");
             return result;
@@ -124,6 +130,34 @@ function snapshot(input, read) {
     }
     catch {
         // Closing rolls back an unfinished snapshot. Never echo SQL, host paths or user queries into a tool result.
+        return { status: "unavailable", reason: "transcript_database_unavailable" };
+    }
+}
+/** `snapshot` for readers that yield mid-scan: one connection and snapshot across awaits; cancellation propagates. */
+async function asyncSnapshot(input, signal, read) {
+    signal?.throwIfAborted();
+    try {
+        const env_2 = { stack: [], error: void 0, hasError: false };
+        try {
+            const db = __addDisposableResource(env_2, new DatabaseSync(input.databasePath, { readOnly: true }), false);
+            const unavailable = beginSnapshot(input, db);
+            if (unavailable)
+                return unavailable;
+            const result = await read(db, inspectTranscriptColumns(db));
+            db.exec("COMMIT");
+            return result;
+        }
+        catch (e_2) {
+            env_2.error = e_2;
+            env_2.hasError = true;
+        }
+        finally {
+            __disposeResources(env_2);
+        }
+    }
+    catch {
+        // Report the caller's abort reason, never the underlying error (which may echo SQL, paths or queries).
+        signal?.throwIfAborted();
         return { status: "unavailable", reason: "transcript_database_unavailable" };
     }
 }
@@ -257,13 +291,17 @@ function regexMatch(regex, text) {
 function literalMatcher(query, prefix = false, ftsPrefilter) {
     const literal = new RegExp((prefix ? "(?<![\\p{L}\\p{N}\\p{Co}])" : "")
         + query.replace(/[.*+?^$(){}|[\]\\]/gu, "\\$&"), "giu");
+    const match = (text) => regexMatch(literal, text);
     return {
         mode: "literal_fallback",
         ...(ftsPrefilter ? { ftsPrefilter } : {}),
-        match: text => regexMatch(literal, text),
+        match, matchAll: texts => texts.map(match),
     };
 }
-/** Use SQLite's exact phrase/Boolean/prefix semantics against a single redacted visible document. */
+/**
+ * Use SQLite's exact phrase/Boolean/prefix semantics against each redacted visible document. FTS5 `MATCH` and
+ * `highlight()` are evaluated per document, so a batch of documents (one rowid each) matches exactly as one at a time.
+ */
 function transcriptMatcher(scratch, query) {
     const quoted = /^"((?:[^"]|"")*)"$/u.exec(query)?.[1]?.replaceAll('""', '"');
     const hasToken = /[\p{L}\p{N}\p{Co}]/u;
@@ -277,15 +315,14 @@ function transcriptMatcher(scratch, query) {
         return literalMatcher(body, prefix, ftsPrefilter);
     }
     scratch.exec("CREATE VIRTUAL TABLE visible USING fts5(text, tokenize='unicode61 remove_diacritics 2'); BEGIN");
-    const put = scratch.prepare("INSERT OR REPLACE INTO visible(rowid,text) VALUES (1,?)");
-    const get = scratch.prepare("SELECT highlight(visible,0,?,?) marked FROM visible WHERE visible MATCH ?");
+    const clear = scratch.prepare("DELETE FROM visible");
+    const put = scratch.prepare("INSERT INTO visible(rowid,text) VALUES (?,?)");
+    const get = scratch.prepare("SELECT rowid id,highlight(visible,0,?,?) marked FROM visible WHERE visible MATCH ?");
     const simpleAscii = /^([A-Za-z0-9]+)(\*)?$/u.exec(query);
     const fastAscii = simpleAscii
         ? new RegExp("(?<![\\p{L}\\p{N}\\p{Co}])" + simpleAscii[1] + (simpleAscii[2] ? "" : "(?![\\p{L}\\p{N}\\p{Co}])"), "giu")
         : undefined;
-    const ftsMatch = (text) => {
-        put.run(text);
-        const marked = get.get(MARK_OPEN, MARK_CLOSE, query)?.marked;
+    const highlighted = (marked) => {
         if (typeof marked !== "string")
             return;
         const position = marked.indexOf(MARK_OPEN);
@@ -296,17 +333,35 @@ function transcriptMatcher(scratch, query) {
             count++;
         return { position, length: marked.indexOf(MARK_CLOSE, position) - position - MARK_OPEN.length, count };
     };
+    // Rowid `i + 1` is `texts[i]`; the table is cleared per batch so earlier documents never match again.
+    const ftsMatchAll = (texts) => {
+        const matches = new Array(texts.length).fill(undefined);
+        if (!texts.length)
+            return matches;
+        clear.run();
+        texts.forEach((text, index) => put.run(index + 1, text));
+        for (const row of get.iterate(MARK_OPEN, MARK_CLOSE, query))
+            matches[Number(row.id) - 1] = highlighted(row.marked);
+        return matches;
+    };
     // Parse even when the authorized corpus is empty.
     try {
-        ftsMatch("syntax check");
+        ftsMatchAll(["syntax check"]);
     }
     catch (error) {
         if (!matchSyntaxError(error))
             throw error;
         return literalMatcher(quoted || query);
     }
-    const match = (text) => fastAscii && !/[^\x00-\x7f]/u.test(text) ? regexMatch(fastAscii, text) : ftsMatch(text);
-    return { mode: "fts5", query, match };
+    const fast = (text) => fastAscii !== undefined && !/[^\x00-\x7f]/u.test(text);
+    const matchAll = (texts) => {
+        const slow = texts.flatMap((text, index) => fast(text) ? [] : [index]);
+        const ftsMatches = ftsMatchAll(slow.map(index => texts[index]));
+        const matches = texts.map(text => fast(text) ? regexMatch(fastAscii, text) : undefined);
+        slow.forEach((index, position) => { matches[index] = ftsMatches[position]; });
+        return matches;
+    };
+    return { mode: "fts5", query, match: text => matchAll([text])[0], matchAll };
 }
 function matchScore(match, text) {
     return match.count / Math.log2(2 + text.length);
@@ -434,8 +489,11 @@ export function searchEventTranscripts(input, options) {
         throw new Error("query must not be blank");
     const { since, until } = dateBounds(input);
     const maxChars = input.maxExcerptChars ?? defaults.defaultSnippetMaxChars;
-    return snapshot(input, (db, columns) => {
-        const env_2 = { stack: [], error: void 0, hasError: false };
+    const yieldEvery = options?.yieldEveryRows ?? defaults.yieldEveryRows;
+    const batchRows = options?.matchBatchRows ?? defaults.matchBatchRows;
+    const { signal } = input;
+    return asyncSnapshot(input, signal, async (db, columns) => {
+        const env_3 = { stack: [], error: void 0, hasError: false };
         try {
             const index = "session_transcript_fts";
             if (!columns(index).has("text")) {
@@ -459,7 +517,7 @@ export function searchEventTranscripts(input, options) {
                 + exceptions.sql + ") w").get(...exceptions.params);
             const matchStart = performance.now();
             const skipCountMs = matchStart - skipStart;
-            const scratch = __addDisposableResource(env_2, new DatabaseSync(":memory:"), false);
+            const scratch = __addDisposableResource(env_3, new DatabaseSync(":memory:"), false);
             const matcher = transcriptMatcher(scratch, query);
             const activeJoin = " CROSS JOIN session_transcript_active_events a ON a.session_id=w.sessionId";
             const payloadJoin = " CROSS JOIN transcript_events e ON e.session_id=a.session_id AND e.seq=a.event_seq";
@@ -516,8 +574,30 @@ export function searchEventTranscripts(input, options) {
             }
             const rows = db.prepare(mainSql);
             const candidates = [];
+            let pending = [];
             let authorizedRawCount = 0, decodeVerifyMs = 0;
+            // Matching is batched; scan order (and so candidate order) is unchanged.
+            const flush = () => {
+                if (!pending.length)
+                    return;
+                const decodeStart = options?.diagnostics ? performance.now() : 0;
+                const matches = matcher.matchAll(pending.map(entry => entry.text));
+                pending.forEach(({ time, ...entry }, index) => {
+                    const match = matches[index];
+                    if (!match)
+                        return;
+                    candidates.push({ ...entry, timestamp: time, score: matchScore(match, entry.text), match });
+                });
+                pending = [];
+                if (options?.diagnostics)
+                    decodeVerifyMs += performance.now() - decodeStart;
+            };
             for (const row of rows.iterate(...bindings)) {
+                // Cooperative yield: the same connection, snapshot and SQL functions stay open across the await.
+                if (yieldEvery > 0 && authorizedRawCount > 0 && authorizedRawCount % yieldEvery === 0) {
+                    signal?.throwIfAborted();
+                    await nextTurn(undefined, { signal });
+                }
                 const decodeStart = options?.diagnostics ? performance.now() : 0;
                 authorizedRawCount++;
                 try {
@@ -533,20 +613,18 @@ export function searchEventTranscripts(input, options) {
                     const time = eventTimestamp(event, row.createdAt);
                     if ((since !== undefined && time < since) || (until !== undefined && time > until))
                         continue;
-                    const match = matcher.match(visible.text);
-                    if (!match)
-                        continue;
-                    candidates.push({
-                        sessionId: String(row.sessionId), seq: Number(row.seq), messageId, role: visible.role, timestamp: time,
-                        score: matchScore(match, visible.text), text: visible.text, match,
-                        channel: row.channel, chatType: row.chatType, displayName: row.displayName,
-                    });
+                    pending.push({ sessionId: String(row.sessionId), seq: Number(row.seq), channel: row.channel, chatType: row.chatType,
+                        displayName: row.displayName, messageId, role: visible.role, text: visible.text, time });
                 }
                 finally {
                     if (options?.diagnostics)
                         decodeVerifyMs += performance.now() - decodeStart;
                 }
+                if (batchRows > 0 && pending.length >= batchRows)
+                    flush();
             }
+            flush();
+            signal?.throwIfAborted();
             // Raw candidates can contain redacted text. Only a trusted reader caller may opt in, never tool input.
             const diagnostics = options?.diagnostics ? {
                 planKind: ftsCandidateQuery !== undefined ? "fts_prefilter" : "active_scan",
@@ -563,12 +641,12 @@ export function searchEventTranscripts(input, options) {
                 skipped: { cold: Number(skipped.cold), stale: Number(skipped.total) - Number(skipped.cold) },
                 ...(diagnostics ? { diagnostics } : {}) };
         }
-        catch (e_2) {
-            env_2.error = e_2;
-            env_2.hasError = true;
+        catch (e_3) {
+            env_3.error = e_3;
+            env_3.hasError = true;
         }
         finally {
-            __disposeResources(env_2);
+            __disposeResources(env_3);
         }
     });
 }
@@ -784,7 +862,7 @@ export function readSessionEvents(input) {
     });
 }
 async function withOodaEvents(input, run) {
-    const env_3 = { stack: [], error: void 0, hasError: false };
+    const env_4 = { stack: [], error: void 0, hasError: false };
     try {
         input.signal?.throwIfAborted();
         let source;
@@ -794,16 +872,16 @@ async function withOodaEvents(input, run) {
         catch {
             return { status: "unavailable", reason: "transcript_database_unavailable" };
         }
-        const reader = __addDisposableResource(env_3, source, false);
+        const reader = __addDisposableResource(env_4, source, false);
         input.signal?.throwIfAborted();
         return await run(reader);
     }
-    catch (e_3) {
-        env_3.error = e_3;
-        env_3.hasError = true;
+    catch (e_4) {
+        env_4.error = e_4;
+        env_4.hasError = true;
     }
     finally {
-        __disposeResources(env_3);
+        __disposeResources(env_4);
     }
 }
 function oodaWindowAllowed(input, branch) {
@@ -853,14 +931,16 @@ export function listOodaEventSessions(input) {
         return { status: "ok", sessions, total: rows.length, hasMore: offset + sessions.length < rows.length };
     });
 }
-export function searchOodaEventTranscripts(input) {
+export function searchOodaEventTranscripts(input, options) {
     const dates = dateBounds(input), query = input.query.trim();
     if (!query)
         throw new Error("query must not be blank");
+    const maxExcerptChars = input.maxExcerptChars ?? defaults.defaultSnippetMaxChars;
+    const batchRows = options?.matchBatchRows ?? defaults.matchBatchRows;
     return withOodaEvents(input, async (source) => {
-        const env_4 = { stack: [], error: void 0, hasError: false };
+        const env_5 = { stack: [], error: void 0, hasError: false };
         try {
-            const scratch = __addDisposableResource(env_4, new DatabaseSync(":memory:"), false);
+            const scratch = __addDisposableResource(env_5, new DatabaseSync(":memory:"), false);
             const matcher = transcriptMatcher(scratch, query);
             const candidates = [];
             const ids = input.sessionId ? [input.sessionId] : source.listSessions().map(row => row.sessionId);
@@ -876,6 +956,21 @@ export function searchOodaEventTranscripts(input) {
                 }
                 const view = oodaSessionView(branch);
                 const checkpoint = candidates.length;
+                let pending = [];
+                const flush = () => {
+                    if (!pending.length)
+                        return;
+                    const matches = matcher.matchAll(pending.map(entry => entry.text));
+                    pending.forEach(({ text, ...meta }, index) => {
+                        const match = matches[index];
+                        if (!match)
+                            return;
+                        candidates.push({
+                            ...meta, score: matchScore(match, text), snippet: matchExcerpt(text, maxExcerptChars, match),
+                        });
+                    });
+                    pending = [];
+                };
                 const result = await source.scanVisible(branch, event => {
                     if (!visibleOodaEvent(event) || (event.kind !== "user" && event.kind !== "assistant") ||
                         (input.role && input.role !== event.role) || !inDates(event.occurredAt, dates))
@@ -883,32 +978,32 @@ export function searchOodaEventTranscripts(input) {
                     const visible = visibleText(oodaMessageEvent(event));
                     if (!visible?.text)
                         return;
-                    const match = matcher.match(visible.text);
-                    if (!match)
-                        return;
-                    candidates.push({
+                    pending.push({
                         sessionId: id, messageId: nullableText(event.eventId), seq: event.seq, role: visible.role,
                         timestamp: event.occurredAt, observedAt: event.observedAt, channel: view.channel, chatType: view.chatType,
                         threadId: view.threadId, rewriteGeneration: view.rewriteGeneration, senderId: nullableText(event.senderId),
-                        displayName: view.displayName, score: matchScore(match, visible.text),
-                        snippet: matchExcerpt(visible.text, input.maxExcerptChars ?? defaults.defaultSnippetMaxChars, match),
+                        displayName: view.displayName, text: visible.text,
                     });
+                    if (batchRows > 0 && pending.length >= batchRows)
+                        flush();
                 }, { signal: input.signal });
                 if (result !== "ready") {
                     candidates.length = checkpoint;
                     stale++;
                 }
+                else
+                    flush();
             }
             // Relevance and occurredAt aren't monotonic in durable sequence order; exact counts and top results need every page.
             const { page: hits, totalMatched, hasMore } = scoreAndPageCandidates(candidates, input, (a, b) => b.sessionId.localeCompare(a.sessionId));
             return { status: "ok", hits, totalMatched, hasMore, queryMode: matcher.mode, skipped: { cold, stale } };
         }
-        catch (e_4) {
-            env_4.error = e_4;
-            env_4.hasError = true;
+        catch (e_5) {
+            env_5.error = e_5;
+            env_5.hasError = true;
         }
         finally {
-            __disposeResources(env_4);
+            __disposeResources(env_5);
         }
     });
 }

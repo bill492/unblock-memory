@@ -317,11 +317,16 @@ export function createSearchTool(
         // Only an admitted query is kept (redacted, bounded) in the local fallback preview; a rejected one never is.
         fallbackQuery = `${queries.vec} [bm25: ${queries.lex}]`;
         request.queries = queries;
-        let apiKey: string | undefined;
-        try { apiKey = await (credential ? credential() : resolveDecisionCredential(decisionModel)); }
-        catch { /* Explicit search can still return local evidence; never expose credential errors. */ }
+        // Credential resolution and manager setup are independent: run them together, then apply the same abort check.
+        const [credentialResult, managerResult] = await Promise.allSettled([
+          Promise.resolve().then(() => credential ? credential() : resolveDecisionCredential(decisionModel)),
+          Promise.resolve().then(() => runtime.getMemorySearchManager(active)),
+        ]);
+        // Explicit search can still return local evidence; never expose credential errors.
+        const apiKey = credentialResult.status === "fulfilled" ? credentialResult.value : undefined;
         signal?.throwIfAborted();
-        const { manager, error } = await runtime.getMemorySearchManager(active);
+        if (managerResult.status === "rejected") throw managerResult.reason;
+        const { manager, error } = managerResult.value;
         measurement.setupMs = performance.now() - started;
         if (!manager) {
           enqueueToolQuery("unavailable", "decision");
@@ -333,6 +338,7 @@ export function createSearchTool(
           sessionFilter,
           maxResults,
           minUsefulness,
+          maxConcurrentJudgments: retrieval.maxConcurrentJudgments,
           apiKey, endpoint: decisionModel.endpoint, model: decisionModel.model, timeoutMs: decisionModel.timeoutMs,
           conversation: selectJudgeConversation(conversation), allowRetrievalFallback: true,
           signal, timings: measurement,

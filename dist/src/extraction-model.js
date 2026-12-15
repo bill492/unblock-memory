@@ -217,15 +217,15 @@ export async function validateExtractedMemories(params) {
     if (!eligible.length)
         return judgments;
     const datedMessages = messages.map(datedMessage);
-    const packs = packDecisionState(eligible, limits.validatorBatchSize, limits.validatorBatchMaxStateBytes, items => ({
-        messages: datedMessages, newMessageIds: newIds, proposals: items.map(({ claim }) => claim),
-    }));
-    for (const { items, state } of packs) {
-        signal.throwIfAborted();
+    const packs = [...packDecisionState(eligible, limits.validatorBatchSize, limits.validatorBatchMaxStateBytes, items => ({
+            messages: datedMessages, newMessageIds: newIds, proposals: items.map(({ claim }) => claim),
+        }))];
+    const judgePack = async ({ items, state }, packSignal) => {
+        packSignal.throwIfAborted();
         if (!state) {
             for (const { order } of items)
                 judgments[order] = { accepted: false, reason: "state_too_large" };
-            continue;
+            return;
         }
         const questions = {};
         for (const index of items.keys()) {
@@ -233,7 +233,7 @@ export async function validateExtractedMemories(params) {
             questions[`support_${index}`] = support;
             questions[`retain_${index}`] = retain;
         }
-        const { answers } = await decideWithModel({ ...params, timeoutMs: limits.validationTimeoutMs }, state, questions, { validateModel: false });
+        const { answers } = await decideWithModel({ ...params, signal: packSignal, timeoutMs: limits.validationTimeoutMs }, state, questions, { validateModel: false });
         for (const [index, { order }] of items.entries()) {
             const support = answers[`support_${index}`];
             const scores = {
@@ -246,6 +246,36 @@ export async function validateExtractedMemories(params) {
                 reason: "judged", scores, thresholds,
             };
         }
+    };
+    const concurrency = params.concurrency ?? limits.validatorConcurrency;
+    const width = concurrency === 0 ? packs.length : Math.min(Math.max(1, concurrency), packs.length);
+    if (width <= 1) {
+        for (const pack of packs)
+            await judgePack(pack, signal);
+        return judgments;
+    }
+    // Each pack writes only its own `judgments[order]` slots, so completion order cannot reorder output.
+    // The first failure aborts in-flight siblings and stops dispatch, bounding the cost of a failed chunk.
+    const local = new AbortController();
+    const packSignal = AbortSignal.any([signal, local.signal]);
+    let next = 0;
+    let failure;
+    const lane = async () => {
+        while (!failure && next < packs.length) {
+            const pack = packs[next++];
+            try {
+                await judgePack(pack, packSignal);
+            }
+            catch (error) {
+                failure ??= { error };
+                local.abort(error);
+            }
+        }
+    };
+    await Promise.all(Array.from({ length: width }, lane));
+    if (failure) {
+        signal.throwIfAborted();
+        throw failure.error;
     }
     return judgments;
 }

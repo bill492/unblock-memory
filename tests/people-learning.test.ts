@@ -12,7 +12,7 @@ import { learningForAgent, PEOPLE_LEARNING_SCHEMA } from "../src/people-learning
 import { reviewWindow } from "../src/people-learning-time.js";
 import { learningSession, reconcilePeopleLearning, STEWARD_MANAGED_MARKER, type PeopleCron } from "../src/people-learning-cron.js";
 import { inventoryPeople, privateJson, type ReviewManifest } from "../src/people-learning-inventory.js";
-import { manifestRevision, PeopleLearningStore, verifyLearningCoverage, type LearningReceipt } from "../src/people-learning-store.js";
+import { manifestRevision, PeopleLearningStore, peopleSourceRevision, verifyLearningCoverage, type LearningReceipt } from "../src/people-learning-store.js";
 import { PeopleStores } from "../src/people-store.js";
 import { ensurePeopleLearningManifests, registerPeopleLearning } from "../src/people-learning-runtime.js";
 import { createAgentDatabase, insertSession, compressAgentTranscripts } from "./helpers/session-database.js";
@@ -1850,4 +1850,25 @@ test("private review state and configured corpora never overlap in either direct
   // A disjoint corpus is fine.
   mkdirSync(join(workspace, "notes"));
   assert.equal((await ensure([join(workspace, "notes")], link)).error, undefined);
+});
+
+test("source revision tracks append-only dossier changes by count and max rowid without rehashing history", () => {
+  const db = new DatabaseSync(":memory:");
+  try {
+    db.exec(`CREATE TABLE people (id TEXT PRIMARY KEY, name TEXT);
+      CREATE TABLE person_dossier_changes (id TEXT PRIMARY KEY, person_id TEXT NOT NULL, action TEXT NOT NULL,
+        before_dossier_json TEXT, after_dossier_json TEXT, reason TEXT NOT NULL, changed_at TEXT NOT NULL);`);
+    db.prepare("INSERT INTO people VALUES ('p1', 'Ada')").run();
+    const empty = peopleSourceRevision(db);
+    const change = db.prepare("INSERT INTO person_dossier_changes VALUES (?, 'p1', 'replace', ?, ?, 'r', 't')");
+    change.run("c1", null, JSON.stringify({ blurb: "first" }));
+    const one = peopleSourceRevision(db);
+    assert.notEqual(one, empty, "an appended dossier change changes the revision");
+    assert.equal(peopleSourceRevision(db), one, "the revision is stable without new commits");
+    change.run("c2", JSON.stringify({ blurb: "first" }), JSON.stringify({ blurb: "second" }));
+    const two = peopleSourceRevision(db);
+    assert.notEqual(two, one, "each further appended change changes the revision");
+    db.prepare("UPDATE people SET name='Ada L' WHERE id='p1'").run();
+    assert.notEqual(peopleSourceRevision(db), two, "mutable tables remain fully row-hashed");
+  } finally { db.close(); }
 });

@@ -55,6 +55,7 @@ declare const RETRIEVAL_DEFAULTS: {
     readonly defaultResults: number;
     readonly maxResults: number;
     readonly candidatesPerLane: number;
+    readonly maxConcurrentJudgments: number;
 };
 declare const SKILL_LIMITS: {
     maxCandidates: number;
@@ -65,6 +66,7 @@ declare const SKILL_LIMITS: {
 };
 declare const MEMORY_LIMITS: {
     maxJudgeCandidates: number;
+    maxConcurrentJudgments: number;
     maxFinalists: number;
     minJudgeBudgetMs: number;
     renderReserveMs: number;

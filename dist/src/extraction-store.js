@@ -315,6 +315,26 @@ export class ExtractionStore {
         // A normal chunk read will verify the current cursor itself.
         return { retained, beforeRead: retained.filter(fence => fence !== stored.cursor) };
     }
+    /**
+     * Read-only twin of `checkpoint()` for an already-complete session: true only when `checkpoint()` would
+     * neither write (no metadata change, no backfill/replay/adopt-policy) nor return a different completion,
+     * and this owner still holds the lease. Anything else falls through to the write path.
+     */
+    isUnchangedSession(session, owner, expectedCompleteRevision, policyFingerprint, since) {
+        const row = this.db.prepare(`SELECT s.metadata,s.cursor,s.extract_since,s.complete_revision,s.policy_fingerprint,
+      w.owner IS ? AND w.lease_until>=? AS leased
+      FROM extraction_sessions s, extraction_worker w WHERE s.session_id=? AND w.id=1`)
+            .get(owner, Date.now(), session.sessionId);
+        if (!row || !row.leased)
+            return false;
+        const stored = storedCheckpoint(row);
+        return stored.completeRevision === expectedCompleteRevision &&
+            stored.policyFingerprint === policyFingerprint &&
+            // `checkpoint()` writes metadata whenever the stored text differs.
+            row.metadata === JSON.stringify(session) &&
+            // Same decision `checkpoint()` makes, so a broader requested backfill is never skipped.
+            checkpointTransition(stored, since, policyFingerprint) === "resume";
+    }
     checkpoint(session, owner, since, policyFingerprint) {
         return immediateTransaction(this.db, () => {
             this.renew(owner);

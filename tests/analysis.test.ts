@@ -787,3 +787,20 @@ test("cluster page snapshot rolls back on failure and joins an outer transaction
     await store.close();
   }
 });
+
+test("duplicate groups look up canonical occurrences through the canonical index", async (t) => {
+  const root = await tempDir(t, "unblock-memory-dup-index-");
+  const store = await createStore({ dbPath: join(root, "index.sqlite"), config: { collections: {} } });
+  try {
+    const db = store.internal.db;
+    ensureMemoryAnalysisSchema(db);
+    ensureMemoryAnalysisSchema(db);
+    const plan = db.prepare(`EXPLAIN QUERY PLAN SELECT duplicate_hash FROM memory_analysis_duplicate_occurrences duplicates
+      WHERE duplicates.run_id = ? AND ((duplicates.canonical_hash = ? AND duplicates.canonical_seq = ?)
+        OR (duplicates.duplicate_hash = ? AND duplicates.duplicate_seq = ?))`)
+      .all<{ detail: string }>("run", "h", 0, "h", 0).map((row) => row.detail).join("\n");
+    assert.match(plan, /idx_memory_analysis_dup_canonical/, plan);
+  } finally {
+    await store.close();
+  }
+});

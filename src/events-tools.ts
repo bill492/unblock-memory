@@ -86,8 +86,9 @@ export function registerEventsTools(
     { ...search, ...chatTypes, ...automationFilter }, async (context, params, signal) => {
       const page = { ...params, limit: params.limit ?? config.defaultSearchLimit, maxExcerptChars: params.maxExcerptChars ?? config.defaultSnippetMaxChars };
       const result = "transcriptSource" in context
-        ? await searchOodaEventTranscripts({ ...page, ...context, signal })
-        : searchEventTranscripts({ ...page, ...context }, { diagnostics: true });
+        ? await searchOodaEventTranscripts({ ...page, ...context, signal }, { matchBatchRows: config.matchBatchRows })
+        : await searchEventTranscripts({ ...page, ...context, signal },
+          { diagnostics: true, yieldEveryRows: config.yieldEveryRows, matchBatchRows: config.matchBatchRows });
       if (result.status !== "ok") return result;
       const diagnostics = "diagnostics" in result ? result.diagnostics : undefined;
       const payload = "diagnostics" in result ? (({ diagnostics: _, ...rest }) => rest)(result) : result;

@@ -28,6 +28,7 @@ export declare const DEFAULTS: ReadonlyDefaults<{
         maxEvidencePerProposal: number;
         validatorBatchSize: number;
         validatorBatchMaxStateBytes: number;
+        validatorConcurrency: number;
         runTimeoutMs: number;
         leaseMs: number;
         heartbeatMs: number;
@@ -43,10 +44,12 @@ export declare const DEFAULTS: ReadonlyDefaults<{
         defaultResults: number;
         maxResults: number;
         candidatesPerLane: number;
+        maxConcurrentJudgments: number;
     };
     memoryWhisperer: {
         defaultApiEndpoint: string;
         maxJudgeCandidates: number;
+        maxConcurrentJudgments: number;
         minJudgeBudgetMs: number;
         renderReserveMs: number;
         maxFinalists: number;
@@ -197,6 +200,7 @@ export declare const DEFAULTS: ReadonlyDefaults<{
         defaultMaxEpisodes: number;
         maxSessionsPerPass: number;
         defaultIntervalMinutes: number;
+        episodeConcurrency: number;
     };
     insideOut: {
         retryFloorMs: number;
@@ -207,6 +211,7 @@ export declare const DEFAULTS: ReadonlyDefaults<{
         defaultMaxInteractions: number;
         defaultMaxContextTokens: number;
         defaultBaselineMinInteractions: number;
+        gradeConcurrency: number;
     };
     sqlite: {
         mainBusyTimeoutMs: number;
@@ -276,6 +281,7 @@ export declare const DEFAULTS: ReadonlyDefaults<{
         leaseMs: number;
         heartbeatMs: number;
         maxConcurrentWorkers: number;
+        maxWakeDeferralMs: number;
     };
     startup: {
         jitterMaxMs: number;
@@ -296,6 +302,8 @@ export declare const DEFAULTS: ReadonlyDefaults<{
         defaultReadMaxChars: number;
         defaultReadMaxEvents: number;
         defaultSnippetMaxChars: number;
+        yieldEveryRows: number;
+        matchBatchRows: number;
     };
     syntheticInput: {
         headerScanChars: number;

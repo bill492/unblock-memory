@@ -363,6 +363,7 @@ function resolveCrystals(value) {
         minClusterWorthiness: f.unit("minClusterWorthiness"),
         maxClustersPerRun: f.int("maxClustersPerRun"),
         maxMembersPerCluster: f.int("maxMembersPerCluster"),
+        readPageSize: f.int("readPageSize"),
         stmStaleAfterMinutes: f.int("stmStaleAfterMinutes"),
         autoPromoteLtm: f.bool("autoPromoteLtm"),
         ltmPromoteMinHelped: f.int("ltmPromoteMinHelped"),

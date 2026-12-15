@@ -72,7 +72,16 @@ export declare class ResponseAuditStore {
     /** Retry eligibility is not completion: include backoff and exhausted work. */
     unresolvedWork(cohort: string, since: number, until: number): number;
     stage<K extends keyof ResponseStages>(cohort: string, e: ResponseEpisode, stage: K, key: string, contract?: ResponseStageContracts[K]): ResponseStages[K] | undefined;
-    stageBegin(keys: string[], now: number): void;
+    /** `episode` scopes the begun keys to that episode's attempt for `refundCancelled`; unscoped begins are not tracked. */
+    stageBegin(keys: string[], now: number, episode?: {
+        cohort: string;
+        e: ResponseEpisode;
+    }): void;
+    /**
+     * Forget a finished episode attempt's in-flight stage scope, so a long pass never accumulates one per episode (and
+     * {@link stageSettled} stays proportional to the episodes still running).
+     */
+    releaseScope(cohort: string, e: ResponseEpisode): void;
     /** Mark begun stage attempts as settled with their own failure so cancellation will not refund them. */
     stageSettled(keys: readonly string[]): void;
     stageSave<K extends keyof ResponseStages>(key: string, result: ResponseStages[K], now: number): void;

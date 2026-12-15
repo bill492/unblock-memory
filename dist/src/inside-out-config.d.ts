@@ -9,5 +9,7 @@ export type InsideOutConfig = {
     /** Work lease per pass (ms); renewed every `heartbeatMs`, which must be shorter. */
     leaseMs?: number;
     heartbeatMs?: number;
+    /** Concurrent decision-model grading calls per source (`1` = serial, `0` = unlimited). */
+    gradeConcurrency?: number;
 };
 export declare function resolveInsideOut(value: unknown): InsideOutConfig;

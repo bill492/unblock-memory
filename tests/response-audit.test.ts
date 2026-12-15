@@ -3,9 +3,9 @@ import test from "node:test";
 import { mkdir, stat } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { createRequire } from "node:module";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { setImmediate as nextTurn } from "node:timers/promises";
+import { setImmediate as nextTurn, setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import type { OpenClawConfig, OpenClawPluginApi } from "openclaw/plugin-sdk/plugin-entry";
 import { resolveConfig } from "../src/config.js";
@@ -2466,4 +2466,135 @@ test("genuine provider failures still consume the bounded retry budget", async t
   const store = new DatabaseSync(options.storePath, { readOnly: true }); t.after(() => store.close());
   assert.equal(store.prepare("SELECT attempts FROM response_results").get()?.attempts, 1);
   assert.ok(Number(store.prepare("SELECT max(attempts) n FROM response_stages").get()?.n) >= 1);
+});
+
+/** Session `s` rewritten as `count` closed episodes: episode i asks "Question i"; "Question i+1" is its feedback. */
+async function multiEpisodeFixture(t: AfterContext, count: number) {
+  const { db, options } = await fixture(t);
+  db.exec("DELETE FROM session_transcript_active_events; DELETE FROM transcript_events");
+  const messages = Array.from({ length: count + 1 }, (_, i) => [user(`Question ${i}`), answer(`Answer ${i}`)]).flat();
+  for (const [i, row] of rows(messages).entries()) {
+    db.prepare("INSERT INTO transcript_events VALUES(?,?,?,?)").run("s", row.seq, row.eventJson, row.createdAt);
+    db.prepare("INSERT INTO session_transcript_active_events VALUES(?,?,?,?)").run("s", i, row.seq, i);
+  }
+  return { db, options };
+}
+const withAudit = (options: Awaited<ReturnType<typeof fixture>>["options"], audit: Partial<typeof config.responseAudit>, store?: string) =>
+  ({ ...options, ...(store ? { storePath: join(dirname(options.storePath), store) } : {}),
+    config: { ...options.config, responseAudit: { ...options.config.responseAudit, ...audit } } });
+const episodeOf = (body: { state: { request?: unknown; originalRequest?: unknown }[] }) => {
+  const match = /Question \d+/.exec(JSON.stringify(body.state[0]!.request ?? body.state[0]!.originalRequest));
+  assert.ok(match, "every judge call carries its episode's request");
+  return match[0];
+};
+
+test("tracked reads hash before decoding: unchanged sessions skip JSON parsing, in-place edits still re-extract", async t => {
+  const { db, options } = await fixture(t); t.after(() => db.close());
+  const reader = new ResponseTranscriptReader(options.databasePath, "main"); t.after(() => reader.close());
+  const first = reader.read(session, config.responseAudit)!;
+  assert.ok(first && !("unchanged" in first) && first.episodes.length === 1);
+  const parse = t.mock.method(JSON, "parse");
+  // A session object (and a fresh reader for admit) bypasses the data_version shortcut: this is the hash-only phase.
+  assert.deepEqual(reader.read(session, config.responseAudit, first.revision), { unchanged: true, revision: first.revision });
+  const other = new ResponseTranscriptReader(options.databasePath, "main"); t.after(() => other.close());
+  assert.deepEqual(other.admit("s", config.responseAudit, undefined, first.revision), { value: { unchanged: true, revision: first.revision } });
+  assert.equal(parse.mock.callCount(), 0, "an unchanged tracked session never decodes a row");
+  parse.mock.restore();
+  assert.equal(reader.read(session, { ...config.responseAudit, maxSessionEvents: 1 }, first.revision), undefined,
+    "the hash-only phase still enforces the session budget");
+  db.prepare("UPDATE transcript_events SET event_json=? WHERE seq=2").run(JSON.stringify({ type: "message", message: answer("Rewritten answer") }));
+  const edited = reader.read(session, config.responseAudit, first.revision)!;
+  assert.ok(edited && !("unchanged" in edited));
+  assert.notEqual(edited.revision, first.revision, "an in-place SQL edit changes the revision");
+  assert.equal(edited.episodes[0]!.answer[0]!.text, "Rewritten answer");
+  const single = new ResponseTranscriptReader(options.databasePath, "main"); t.after(() => single.close());
+  assert.deepEqual(edited, single.read(session, config.responseAudit), "two-phase and single-pass reads agree, revision included");
+});
+
+test("episodeConcurrency overlaps a session's episodes within an exact maxEpisodes budget", { timeout: 20_000 }, async t => {
+  const { db, options } = await multiEpisodeFixture(t, 4); t.after(() => db.close());
+  const active = new Map<string, number>();
+  let peak = 0;
+  t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+    const body = JSON.parse(String(init.body));
+    const id = episodeOf(body);
+    active.set(id, (active.get(id) ?? 0) + 1);
+    peak = Math.max(peak, active.size);
+    try { await delay(25); return Response.json(payload(body)); }
+    finally { const left = active.get(id)! - 1; if (left) active.set(id, left); else active.delete(id); }
+  });
+  for (const [episodeConcurrency, maxEpisodes, expectedPeak, attempted] of [[1, 3, 1, 3], [2, 3, 2, 3], [0, 0, 4, 4]] as const) {
+    peak = 0;
+    const result = await auditResponses(withAudit(options, { episodeConcurrency, maxEpisodes }, `concurrency-${episodeConcurrency}.sqlite`));
+    assert.equal(result.status, "ok");
+    assert.equal(peak, expectedPeak, `concurrency ${episodeConcurrency}: episodes judged at once`);
+    assert.equal(result.coverage?.attempted, attempted, `concurrency ${episodeConcurrency}: the budget is exact`);
+    assert.equal(result.coverage?.evaluated, attempted, "queued freshness reads share one transcript worker");
+    assert.equal(result.coverage?.failed, 0);
+    if (maxEpisodes) assert.ok(result.coverage!.deferredByLimit >= 1, "the episode past the budget is deferred");
+  }
+});
+
+test("concurrent episodes keep separate in-flight stage sets, so cancelling one never refunds or drops a sibling's", async t => {
+  const { options } = await fixture(t);
+  await mkdir(dirname(options.storePath), { recursive: true });
+  const store = new ResponseAuditStore(options.storePath); t.after(() => store.close());
+  const cohort = "cohort";
+  const base = responseEpisodes(session, basic(), config.responseAudit).episodes[0]!;
+  const [a, b] = [{ ...base, id: "a", inputHash: "ha" }, { ...base, id: "b", inputHash: "hb" }];
+  store.observe(cohort, "s", [a, b]);
+  const now = Date.now();
+  store.attempted(cohort, a, now);
+  store.stage(cohort, a, "quality", "a-quality");
+  store.stageBegin(["a-quality"], now, { cohort, e: a });
+  // The second episode's attempt must not forget the first's in-flight stage.
+  store.attempted(cohort, b, now);
+  store.stage(cohort, b, "quality", "b-quality");
+  store.stage(cohort, b, "feedback", "b-feedback");
+  store.stageBegin(["b-quality", "b-feedback"], now, { cohort, e: b });
+  store.stageSettled(["b-feedback"]);
+  const read = () => {
+    using state = new DatabaseSync(options.storePath, { readOnly: true });
+    return {
+      stages: Object.fromEntries(state.prepare("SELECT key,status,attempts FROM response_stages ORDER BY key").all()
+        .map(row => [String(row.key), `${row.status}:${row.attempts}`])),
+      episodes: Object.fromEntries(state.prepare("SELECT id,status,attempts FROM response_results ORDER BY id").all()
+        .map(row => [String(row.id), `${row.status}:${row.attempts}`])),
+    };
+  };
+  store.refundCancelled(cohort, a);
+  assert.deepEqual(read(), {
+    stages: { "a-quality": "pending:0", "b-feedback": "failed:1", "b-quality": "failed:1" },
+    episodes: { a: "pending:0", b: "failed:1" },
+  }, "only the cancelled episode and its own in-flight stage are refunded");
+  store.refundCancelled(cohort, b);
+  assert.deepEqual(read(), {
+    stages: { "a-quality": "pending:0", "b-feedback": "failed:1", "b-quality": "pending:0" },
+    episodes: { a: "pending:0", b: "pending:0" },
+  }, "the sibling still refunds its in-flight stage; a settled provider failure keeps its attempt");
+});
+
+test("cancelling concurrent episodes refunds every episode and every in-flight stage", { timeout: 10_000 }, async t => {
+  const { db, options } = await multiEpisodeFixture(t, 2); t.after(() => db.close());
+  const controller = new AbortController();
+  const started = new Set<string>();
+  t.mock.method(globalThis, "fetch", (_url: string, init: RequestInit) => {
+    started.add(episodeOf(JSON.parse(String(init.body))));
+    return new Promise<Response>((_resolve, reject) => {
+      init.signal?.addEventListener("abort", () => reject(init.signal!.reason), { once: true });
+    });
+  });
+  const run = auditResponses({ ...withAudit(options, { episodeConcurrency: 2 }), signal: controller.signal });
+  for (let i = 0; started.size < 2; i++) { assert.ok(i < 400, "both episodes start"); await delay(5); }
+  controller.abort();
+  const result = await run;
+  assert.equal(result.status, "unavailable");
+  assert.equal(result.coverage?.failed, 0);
+  using state = new DatabaseSync(options.storePath, { readOnly: true });
+  assert.deepEqual(state.prepare("SELECT attempts,attempted_at,status FROM response_results ORDER BY id").all()
+    .map(row => ({ attempts: row.attempts, attemptedAt: row.attempted_at, status: row.status })),
+  [{ attempts: 0, attemptedAt: null, status: "pending" }, { attempts: 0, attemptedAt: null, status: "pending" }]);
+  const stages = state.prepare("SELECT attempts,attempted_at FROM response_stages").all();
+  assert.ok(stages.length >= 4, "both episodes had begun stages");
+  assert.ok(stages.every(row => row.attempts === 0 && row.attempted_at === null), "every in-flight stage is refunded");
 });

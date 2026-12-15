@@ -1896,3 +1896,93 @@ test("archive grading: a display:false inter_session carrier resets history whil
     assert.doesNotMatch(bodies[0]!, /STALE_ANSWER|INTERSESSION_BODY/u, `${field}: the carrier reset history and was never graded`);
   }
 });
+
+test("insideOut.gradeConcurrency defaults to serial, accepts 0 as unlimited, and rejects invalid values", () => {
+  assert.equal(cfg().insideOut.gradeConcurrency, 1);
+  assert.equal(cfg({ gradeConcurrency: 0 }).insideOut.gradeConcurrency, 0);
+  assert.equal(cfg({ gradeConcurrency: 8 }).insideOut.gradeConcurrency, 8);
+  for (const gradeConcurrency of [-1, 1.5, null, "2"]) assert.throws(() => cfg({ gradeConcurrency }), /insideOut.gradeConcurrency/u);
+});
+
+async function manyReplySession(t: import("node:test").TestContext, prefix: string, count: number, senderId = "bek") {
+  const root = await tempDir(t, prefix), sessionsDir = join(root, "sessions");
+  await mkdir(sessionsDir);
+  const reply = (text: string) => ({ ...user(text, senderId),
+    __openclaw: { senderId, senderIdentity: { senderKind: "human", id: senderId, pluginId: "slack", accountId: "default" } } });
+  await writeFile(join(sessionsDir, "s.jsonl"), [{ type: "session", id: "s" },
+    ...Array.from({ length: count }, (_, i) => [event(`a${i}`, assistant(`Answer ${i}`)), event(`r${i}`, reply(`Reply ${i}`))]).flat(),
+  ].map(e => JSON.stringify(e)).join("\n"));
+  return { root, sessionsDir, storePath: join(root, "unblock-memory.sqlite") };
+}
+
+test("gradeConcurrency > 1 overlaps grading calls while maxInteractions stays exact at dispatch", async t => {
+  const { root, sessionsDir, storePath } = await manyReplySession(t, "inside-out-concurrency-", 6);
+  let active = 0, peak = 0, release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const targets: string[] = [];
+  const fetchMock = t.mock.method(globalThis, "fetch", async (_url: unknown, init: RequestInit) => {
+    targets.push(JSON.parse(String(init.body)).state[0].target.text);
+    peak = Math.max(peak, ++active);
+    if (active >= 3) release();
+    await gate;
+    active--;
+    return graded(0.4);
+  });
+  const result = await runInsideOut({ agentId: "main", databasePath: join(root, "absent.sqlite"), sessionsDir, storePath,
+    config: cfg({ gradeConcurrency: 3, maxInteractions: 4 }) });
+  assert.equal(peak, 3, "three grading calls were in flight at once");
+  assert.equal(fetchMock.mock.callCount(), 4, "the budget counts in-flight grades, so no call exceeds maxInteractions");
+  assert.deepEqual(targets, ["Reply 0", "Reply 1", "Reply 2", "Reply 3"], "interactions are dispatched in transcript order");
+  assert.equal("reviewed" in result && result.reviewed, 4);
+  assert.deepEqual(reportInsideOut(storePath).map(row => row.message_id).sort(), ["r0", "r1", "r2", "r3"]);
+  // The partial pass resumes from the per-interaction cache: only the remaining reply is graded.
+  targets.length = 0;
+  await runInsideOut({ agentId: "main", databasePath: join(root, "absent.sqlite"), sessionsDir, storePath,
+    config: cfg({ gradeConcurrency: 0 }) });
+  assert.deepEqual(targets, ["Reply 4", "Reply 5"]);
+});
+
+test("concurrent retry grading still rechecks purge and retry eligibility immediately before each dispatch", async t => {
+  const { root, sessionsDir, storePath } = await manyReplySession(t, "inside-out-concurrency-purge-", 4, "U111");
+  const people = new PeopleStore(storePath, { maxOpenTodos: 100, maxBlurbChars: 1000 });
+  t.after(() => people.close());
+  const person = people.upsertIdentity({ provider: "slack", accountScope: "default", externalId: "U111", displayName: "Bek" }).person.id;
+  const options = { agentId: "main", databasePath: join(root, "absent.sqlite"), sessionsDir, storePath, config: cfg({ gradeConcurrency: 2 }) };
+  const fetchMock = t.mock.method(globalThis, "fetch", async () => Response.json({ answers: {} }));
+  const failed = await runInsideOut(options);
+  assert.equal("failed" in failed && failed.failed, 4);
+
+  let second!: () => void;
+  const bothInFlight = new Promise<void>(resolve => { second = resolve; });
+  let retryFetches = 0;
+  fetchMock.mock.mockImplementation(async () => {
+    const call = ++retryFetches;
+    if (call === 2) second();
+    if (call === 1) {
+      await bothInFlight;
+      // Operator purges this person while two retries are in flight.
+      assert.equal(purgeInsideOutPerson(storePath, person, { grades: true }).grades, 4);
+    }
+    return graded(0.9);
+  });
+  const retried = await runInsideOut({ ...options, retry: true });
+  assert.equal(retryFetches, 2, "only the two already in-flight retries were sent; later purged rows are never dispatched");
+  assert.equal("reviewed" in retried && retried.reviewed, 0, "in-flight results cannot overwrite purge tombstones");
+  assert.ok(reportInsideOut(storePath).every(row => row.error === "Purged by operator" && emotions.every(e => row[e] === null)));
+});
+
+test("an aborted concurrent pass settles every in-flight grade without publishing late saves", async t => {
+  const { root, sessionsDir, storePath } = await manyReplySession(t, "inside-out-concurrency-abort-", 3);
+  const controller = new AbortController();
+  let started = 0;
+  t.mock.method(globalThis, "fetch", (_url: unknown, init: RequestInit) => new Promise<Response>((resolve, reject) => {
+    if (++started === 3) controller.abort(new Error("stop"));
+    init.signal?.addEventListener("abort", () => reject(init.signal!.reason), { once: true });
+    setTimeout(() => resolve(graded(0.4)), 200);
+  }));
+  await assert.rejects(runInsideOut({ agentId: "main", databasePath: join(root, "absent.sqlite"), sessionsDir, storePath,
+    config: cfg({ gradeConcurrency: 0 }), signal: controller.signal }), /stop/u);
+  assert.equal(started, 3);
+  await new Promise(resolve => setTimeout(resolve, 300));
+  assert.deepEqual(reportInsideOut(storePath), [], "no grade from the aborted pass was saved, before or after it returned");
+});

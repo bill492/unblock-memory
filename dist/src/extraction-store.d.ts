@@ -89,6 +89,12 @@ export declare class ExtractionStore {
         retained: string[];
         beforeRead: string[];
     } | null;
+    /**
+     * Read-only twin of `checkpoint()` for an already-complete session: true only when `checkpoint()` would
+     * neither write (no metadata change, no backfill/replay/adopt-policy) nor return a different completion,
+     * and this owner still holds the lease. Anything else falls through to the write path.
+     */
+    isUnchangedSession(session: ExtractionSession, owner: string, expectedCompleteRevision: string, policyFingerprint: string, since?: number): boolean;
     checkpoint(session: ExtractionSession, owner: string, since?: number, policyFingerprint?: string): Checkpoint;
     records(sessionId?: string, paths?: readonly string[]): ExtractedRecord[];
     reset(sessionId: string, cursor: string | null, owner: string, policyFingerprint?: string): void;

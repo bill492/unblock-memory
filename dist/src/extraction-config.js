@@ -14,7 +14,8 @@ export function resolveExtraction(value, corpora) {
     const defaults = { enabled: false, publish: false, intervalMinutes: DEFAULTS.extraction.intervalMinutes,
         chatTypes: [], historyMessages: DEFAULTS.extraction.historyMessages, maxBatches: DEFAULTS.extraction.maxBatches,
         maxEntryBytes: 0, ...extractionProposalLimits({}), minSupport: DEFAULTS.extraction.minSupport,
-        minRetention: DEFAULTS.extraction.minRetention, minReplacement: DEFAULTS.extraction.minReplacement };
+        minRetention: DEFAULTS.extraction.minRetention, minReplacement: DEFAULTS.extraction.minReplacement,
+        validatorConcurrency: DEFAULTS.extraction.validatorConcurrency };
     if (value === undefined)
         return defaults;
     if (!value || typeof value !== "object" || Array.isArray(value))
@@ -53,5 +54,6 @@ export function resolveExtraction(value, corpora) {
         historyMessages: integer("historyMessages"), maxBatches: integer("maxBatches"),
         maxEntryBytes: integer("maxEntryBytes"), maxProposals: integer("maxProposals"), maxFactChars: integer("maxFactChars"),
         maxQuoteChars: integer("maxQuoteChars"), maxEvidencePerProposal: integer("maxEvidencePerProposal"),
-        minSupport: probability("minSupport"), minRetention: probability("minRetention"), minReplacement: probability("minReplacement") };
+        minSupport: probability("minSupport"), minRetention: probability("minRetention"), minReplacement: probability("minReplacement"),
+        validatorConcurrency: integer("validatorConcurrency") };
 }

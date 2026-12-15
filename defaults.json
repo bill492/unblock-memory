@@ -21,6 +21,7 @@
     "maxEvidencePerProposal": 4,
     "validatorBatchSize": 4,
     "validatorBatchMaxStateBytes": 240000,
+    "validatorConcurrency": 1,
     "runTimeoutMs": 600000,
     "leaseMs": 180000,
     "heartbeatMs": 30000,
@@ -35,11 +36,13 @@
   "retrieval": {
     "defaultResults": 5,
     "maxResults": 0,
-    "candidatesPerLane": 10
+    "candidatesPerLane": 10,
+    "maxConcurrentJudgments": 8
   },
   "memoryWhisperer": {
     "defaultApiEndpoint": "",
     "maxJudgeCandidates": 6,
+    "maxConcurrentJudgments": 8,
     "minJudgeBudgetMs": 500,
     "renderReserveMs": 25,
     "maxFinalists": 4,
@@ -189,7 +192,8 @@
     "defaultLookbackDays": 30,
     "defaultMaxEpisodes": 20,
     "maxSessionsPerPass": 0,
-    "defaultIntervalMinutes": 60
+    "defaultIntervalMinutes": 60,
+    "episodeConcurrency": 1
   },
   "insideOut": {
     "retryFloorMs": 3600000,
@@ -199,7 +203,8 @@
     "defaultIntervalMinutes": 1440,
     "defaultMaxInteractions": 100,
     "defaultMaxContextTokens": 30000,
-    "defaultBaselineMinInteractions": 20
+    "defaultBaselineMinInteractions": 20,
+    "gradeConcurrency": 1
   },
   "sqlite": {
     "mainBusyTimeoutMs": 5000,
@@ -266,7 +271,8 @@
     "maxAgeDays": 0,
     "leaseMs": 120000,
     "heartbeatMs": 20000,
-    "maxConcurrentWorkers": 2
+    "maxConcurrentWorkers": 2,
+    "maxWakeDeferralMs": 30000
   },
   "startup": {
     "jitterMaxMs": 15000
@@ -286,7 +292,9 @@
     "defaultReadRadius": 6,
     "defaultReadMaxChars": 24000,
     "defaultReadMaxEvents": 50,
-    "defaultSnippetMaxChars": 600
+    "defaultSnippetMaxChars": 600,
+    "yieldEveryRows": 200,
+    "matchBatchRows": 64
   },
   "syntheticInput": {
     "headerScanChars": 4096

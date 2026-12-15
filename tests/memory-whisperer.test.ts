@@ -254,6 +254,28 @@ test("judgment deadline delivers completed evidence, but session cancellation dr
   }
 });
 
+test("memoryWhisperer.maxConcurrentJudgments bounds judgments in flight without dropping any", async t => {
+  let inFlight = 0, peak = 0, judged = 0;
+  t.mock.method(globalThis, "fetch", async () => {
+    peak = Math.max(peak, ++inFlight);
+    await new Promise(resolve => setImmediate(resolve));
+    inFlight--;
+    judged++;
+    return response(0.95);
+  });
+  for (const [maxConcurrentJudgments, expected] of [[2, 2], [0, 6], [undefined, 6]] as const) {
+    peak = 0; judged = 0;
+    const h = harness([], { config: { minJudgeBudgetMs: 0, maxJudgeCandidates: 6,
+      ...(maxConcurrentJudgments === undefined ? {} : { maxConcurrentJudgments }) },
+      hybrid: async () => Array.from({ length: 6 }, (_, i) => hit(`evidence ${i}`)) });
+    try {
+      assert.ok(await h.before(event, { ...context, runId: `run-concurrency-${maxConcurrentJudgments}` }));
+      assert.equal(judged, 6, "every capped candidate is still judged");
+      assert.equal(peak, expected, `peak in flight for maxConcurrentJudgments=${maxConcurrentJudgments}`);
+    } finally { h.stop(); }
+  }
+});
+
 test("query API failures and inner timeouts fall back to deterministic lex/vec queries and still judge with decision model", async t => {
   for (const mode of ["invalid_response", "unavailable", "credentials", "inner_timeout"] as const) {
     await t.test(mode, async t => {

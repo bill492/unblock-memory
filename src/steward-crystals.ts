@@ -24,6 +24,8 @@ export const CRYSTALS_DEFAULTS = {
   minClusterWorthiness: 0.65,
   maxClustersPerRun: 0,
   maxMembersPerCluster: 12,
+  /** Cluster members fetched per analysis read (`0` = the whole cluster in one read); independent of `maxMembersPerCluster`. */
+  readPageSize: 50,
   stmStaleAfterMinutes: 20_160,
   autoPromoteLtm: false,
   ltmPromoteMinHelped: 0,
@@ -83,6 +85,8 @@ export type CrystalsPassOptions = {
   syntheticInput?: SyntheticInputFilterConfig;
   maxClustersPerRun?: number;
   maxMembersPerCluster?: number;
+  /** Members per `fetchCluster` page while auditing a cluster (`0` = whole cluster in one read). */
+  readPageSize?: number;
   stmStaleAfterMinutes?: number;
   autoPromoteLtm?: boolean;
   ltmPromoteMinHits?: number;
@@ -113,7 +117,7 @@ export type CrystalsPassResult = Outcome & Counts & { reclustered: boolean; next
 
 const WATERMARK_VERSION = 1;
 const MINUTE_MS = 60_000;
-// The native analysis list and each members page can return at most 50 rows.
+// Default page size for the analysis cluster list.
 const ANALYSIS_PAGE_LIMIT = 50;
 const hash = (text: string) => createHash("sha256").update(text).digest("hex");
 const SYSTEM_PROMPT = `Distill workspace memory evidence into at most one self-contained Memory Crystal. Use action="skip" by default; zero crystals in a run is normal and preferred over weak or noisy crystals.
@@ -429,6 +433,7 @@ export async function runCrystalsPass(options: CrystalsPassOptions): Promise<Cry
     maxClusters = ANALYSIS_PAGE_LIMIT,
     maxClustersPerRun = CRYSTALS_DEFAULTS.maxClustersPerRun,
     maxMembersPerCluster = CRYSTALS_DEFAULTS.maxMembersPerCluster,
+    readPageSize = CRYSTALS_DEFAULTS.readPageSize,
     stmStaleAfterMinutes = CRYSTALS_DEFAULTS.stmStaleAfterMinutes,
     autoPromoteLtm = CRYSTALS_DEFAULTS.autoPromoteLtm,
     ltmPromoteMinHits = CRYSTALS_DEFAULTS.ltmPromoteMinHits,
@@ -441,7 +446,7 @@ export async function runCrystalsPass(options: CrystalsPassOptions): Promise<Cry
   for (const [name, value, minimum] of [["intervalMinutes", intervalMinutes, 1], ["reclusterMinIntervalMinutes", reclusterMinIntervalMinutes, 0],
     ["minClusterSize", minClusterSize, 1], ["minDistinctSources", minDistinctSources, 0],
     ["maxClusters", maxClusters, 1], ["maxClustersPerRun", maxClustersPerRun, 0],
-    ["maxMembersPerCluster", maxMembersPerCluster, 0], ["stmStaleAfterMinutes", stmStaleAfterMinutes, 0],
+    ["maxMembersPerCluster", maxMembersPerCluster, 0], ["readPageSize", readPageSize, 0], ["stmStaleAfterMinutes", stmStaleAfterMinutes, 0],
     ["ltmPromoteMinHits", ltmPromoteMinHits, 0],
     ["timeoutMs", timeoutMs, 0], ["leaseMs", leaseMs, 1], ["heartbeatMs", heartbeatMs, 1]] as const) {
     if (!Number.isSafeInteger(value) || value < minimum) throw new RangeError(`${name} must be an integer >= ${minimum}`);
@@ -512,11 +517,10 @@ export async function runCrystalsPass(options: CrystalsPassOptions): Promise<Cry
           .run(agentId, WORKSPACE_AUDIENCE, digest, RECIPE_HASH, reason ? redactSecrets(reason).slice(0, 500) : null, now()));
         seenDigests.add(digest);
       };
-      // Pages hold at most 50 rows: a larger (or `0` = unlimited) member cap gathers its sample across pages.
+      // Every member is audited, so reads page by `readPageSize` (`0` = one read); `maxMembersPerCluster` caps ranking only.
       const memberLimit = maxMembersPerCluster || Number.POSITIVE_INFINITY;
-      const pageLimit = Math.min(memberLimit, ANALYSIS_PAGE_LIMIT);
       const readRanked = async (clusterId: string, availableSize: number) => {
-        const members = await readWorkspaceEvidence(options, clusterId, availableSize, runId, pageLimit, allowed, signal, minClusterSize);
+        const members = await readWorkspaceEvidence(options, clusterId, availableSize, runId, readPageSize, allowed, signal, minClusterSize);
         if (!members || members === "audience") return members;
         const distinct = distinctEvidence(members);
         if (distinct.length < minClusterSize || !hasDistinctSupport(distinct, minDistinctSources)) return undefined;

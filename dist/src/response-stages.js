@@ -23,7 +23,7 @@ export async function assessResponseStages(store, cohort, e, params, sentimentEn
         sentiment: sentimentEnabled ? store.stage(cohort, e, "sentiment", keys.sentiment) : undefined,
         begin(stages) {
             params.signal.throwIfAborted();
-            store.stageBegin(stages.map(stage => keys[stage]), Date.now());
+            store.stageBegin(stages.map(stage => keys[stage]), Date.now(), { cohort, e });
             usage.stageAttempts += stages.length;
         },
         save(stage, result) {

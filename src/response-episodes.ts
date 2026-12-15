@@ -353,23 +353,36 @@ export class ResponseTranscriptReader {
       const session: ResponseSession = { sessionId, accountId: String(window.accountId),
         conversationId: String(window.conversationId), chatType: String(window.chatType) };
       const limits = responseEpisodeLimits(config);
+      const budget = { maxEvents: limits.maxSessionEvents || Infinity, maxBytes: limits.maxSessionBytes || Infinity };
       // Exact active content catches in-place edits and branch changes even when writer
       // watermarks are absent. Raw text is never retained in the checkpoint database.
       const overrides = responseLimitOverrides(limits);
-      const revisionHash = streamingRowsHash([RESPONSE_EXTRACTOR_VERSION, session, config.historyMessages, [...config.senderIds].sort()],
-        Object.keys(overrides).length ? [overrides] : []);
-      // One streaming pass: rows are hashed and extracted as they decode, never collected.
+      const revisionHash = () => streamingRowsHash([RESPONSE_EXTRACTOR_VERSION, session, config.historyMessages,
+        [...config.senderIds].sort()], Object.keys(overrides).length ? [overrides] : []);
+      let revision: string | undefined;
+      if (admitSince === undefined && previousRevision !== undefined) {
+        // Phase 1 for a checkpointed tracked session: hash raw rows only. Unchanged (the common case) never decodes.
+        const hash = revisionHash();
+        const snapshot = this.#transcripts.forEachActiveEvent(session.sessionId, row => hash.add(row), budget);
+        if (snapshot.kind !== "ready") return { value: undefined, unavailable: snapshot.kind };
+        revision = hash.digest();
+        this.#last = { key, version, revision };
+        if (revision === previousRevision) return { value: { unchanged: true as const, revision } };
+      }
+      // One streaming decode pass, in the same read snapshot: rows are hashed (unless phase 1 already did) and
+      // extracted as they decode, never collected.
+      const hash = revision === undefined ? revisionHash() : undefined;
       const extractor = responseEpisodeExtractor(session, config);
       let approved = admitSince === undefined;
       const snapshot = this.#transcripts.forEachActiveEvent(session.sessionId, row => {
         const decoded = decodeResponseRow(row);
         approved ||= row.createdAt >= admitSince! && approvedSenderEvent(decoded, config);
-        revisionHash.add(row);
+        hash?.add(row);
         extractor.add(row, decoded);
-      }, { maxEvents: limits.maxSessionEvents || Infinity, maxBytes: limits.maxSessionBytes || Infinity });
+      }, budget);
       if (snapshot.kind !== "ready") return { value: undefined, unavailable: snapshot.kind };
       if (!approved) return { value: null };
-      const revision = revisionHash.digest();
+      revision ??= hash!.digest();
       this.#last = { key, version, revision };
       if (revision === previousRevision) return { value: { unchanged: true as const, revision } };
       return { value: { ...extractor.finish(), revision } };
@@ -435,7 +448,9 @@ export class OodaResponseTranscriptReader {
     if (typeof input !== "string" && JSON.stringify(input) !== JSON.stringify(session)) return { value: undefined, unavailable: "stale" };
     if (branch.session.status === "archived") return { value: undefined, unavailable: "cold" };
     const limits = responseEpisodeLimits(config);
-    const revision = jsonHash(["ooda", RESPONSE_EXTRACTOR_VERSION, session, branch.rewriteGeneration, branch.maxSeq, config]);
+    // Scheduling-only knobs stay out of the revision so tuning them never invalidates checkpoints.
+    const revision = jsonHash(["ooda", RESPONSE_EXTRACTOR_VERSION, session, branch.rewriteGeneration, branch.maxSeq,
+      { ...config, episodeConcurrency: undefined }]);
     if (since === undefined && revision === previousRevision) return { value: { unchanged: true, revision } };
     let approved = since === undefined;
     const extractor = responseEpisodeExtractor(session, config);
@@ -467,6 +482,7 @@ export class ResponseTranscriptSource {
   readonly #reuse: boolean;
   readonly #source?: TranscriptSourceDescriptor;
   #reader?: Reader;
+  #queue: Promise<unknown> = Promise.resolve();
   constructor(databasePath: string, agentId: string, options: { signal?: AbortSignal; workers?: WorkerTracker; reuse?: boolean;
     transcriptSource?: TranscriptSourceDescriptor } = {}) {
     this.#databasePath = databasePath;
@@ -490,7 +506,14 @@ export class ResponseTranscriptSource {
     return this.#run({ op: "read", input, config, ...(previousRevision !== undefined ? { previousRevision } : {}) }) as
       Promise<ResponseRead>;
   }
-  async #run(request: ResponseTranscriptRequest) {
+  #run(request: ResponseTranscriptRequest): Promise<unknown> {
+    if (!this.#reuse) return this.#request(request);
+    // A reused worker serves one request at a time: concurrent episodes queue their freshness reads.
+    const result = this.#queue.then(() => this.#request(request));
+    this.#queue = result.catch(() => {});
+    return result;
+  }
+  async #request(request: ResponseTranscriptRequest) {
     this.#signal?.throwIfAborted();
     this.#workers.admit();
     const workerData: ResponseTranscriptWorkerData = this.#source ?? { kind: "openclaw", dbPath: this.#databasePath, agentId: this.#agentId };

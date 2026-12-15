@@ -194,6 +194,8 @@ type StewardCrystalsConfig = {
   maxClustersPerRun: number;
   /** Evidence members sent per cluster, gathered across analysis pages (`0` = every member). */
   maxMembersPerCluster: number;
+  /** Cluster members fetched per analysis read while auditing a cluster (`0` = the whole cluster in one read). */
+  readPageSize: number;
   /** STM lifetime, renewed by new evidence or by verifying a crystal with hits (`0` = never). */
   stmStaleAfterMinutes: number;
   /** Enable hit-based STM → LTM promotion. */
@@ -628,6 +630,7 @@ function resolveCrystals(value: unknown): StewardCrystalsConfig {
     minClusterWorthiness: f.unit("minClusterWorthiness"),
     maxClustersPerRun: f.int("maxClustersPerRun"),
     maxMembersPerCluster: f.int("maxMembersPerCluster"),
+    readPageSize: f.int("readPageSize"),
     stmStaleAfterMinutes: f.int("stmStaleAfterMinutes"),
     autoPromoteLtm: f.bool("autoPromoteLtm"),
     ltmPromoteMinHelped: f.int("ltmPromoteMinHelped"),

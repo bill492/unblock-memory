@@ -15,6 +15,7 @@ import { MEMORY_DATABASE } from "../src/memory-database.js";
 import { WorkStore } from "../src/work-store.js";
 import { QmdMemoryRuntime } from "../src/qmd-runtime.js";
 import { QmdMemoryManager } from "../src/manager.js";
+import { createCommitCoalescer } from "../src/ooda-plugin.js";
 import { record } from "../src/guards.js";
 import { ResponseTranscriptSource } from "../src/response-episodes.js";
 import { resolveOodaConfig } from "../src/ooda-config.js";
@@ -652,6 +653,86 @@ test("a failed admitted sync retries the owed OODA commit with no periodic inter
   assert.ok(starts[2]! - starts[1]! >= 500, "consecutive failures increase the backoff");
   const result = await h.call("memory_search", { query: "indigo metronome" }, committed.context);
   assert.match(JSON.stringify(result.results), /indigo metronome/u);
+});
+
+test("a retrieval wake defers the commit-triggered sync until it settles or reaches its deadline", { timeout: 60_000 }, async t => {
+  for (const release of ["settles", "deadline"] as const) await t.test(release, async t => {
+    const h = await oodaMemory(t, { syncIntervalMs: 0, decisionModel: decisions,
+      memoryWhisperer: { corpora: ["sessions"], cooldownTurns: 0 } });
+    const recalling = latch(), finish = latch();
+    t.after(() => finish.resolve());
+    // Every wake whisperer's model call holds until `finish`: the retrieval wake stays in flight meanwhile.
+    t.mock.method(globalThis, "fetch", async (_url: URL | string, init: RequestInit) => {
+      recalling.resolve();
+      await finish.promise;
+      return decisionReply(JSON.parse(String(init.body)));
+    });
+    await h.service.start();
+    await eventually(() => h.call("memory_sync_status"), receipt => receipt.status === "completed");
+    let syncs = 0;
+    const sync = QmdMemoryManager.prototype.syncSessions;
+    t.mock.method(QmdMemoryManager.prototype, "syncSessions", function (this: QmdMemoryManager, ...args: Parameters<typeof sync>) {
+      syncs++;
+      return sync.apply(this, args);
+    });
+    const woke = h.wake("Where is the cobalt lantern?", { runId: `deferred-${release}`, deadlineMs: release === "deadline" ? 1_500 : 60_000 });
+    await recalling.promise;
+    const committed = h.commit(h.main.context.sessionKey, h.main.context.principal, "Remember the saffron gyroscope.");
+    await delay(250);
+    assert.equal(syncs, 0, "the commit sync waits for the in-flight retrieval wake");
+    if (release === "settles") {
+      finish.resolve();
+      await woke;
+    }
+    // The deadline releases the hold even though recall is still blocked.
+    await eventually(() => syncs, count => count === 1);
+    finish.resolve();
+    await woke;
+    await eventually(() => h.call("memory_sync_status"), receipt => receipt.status === "completed");
+    assert.equal(syncs, 1, "the deferred commit runs exactly one sync");
+    const result = await h.call("memory_search", { query: "saffron gyroscope" }, committed.context);
+    assert.match(JSON.stringify(result.results), /saffron gyroscope/u);
+  });
+});
+
+test("overlapping retrieval wakes cannot defer an owed commit sync past maxWakeDeferralMs", async t => {
+  for (const maxWakeDeferralMs of [300, 0]) await t.test(`maxWakeDeferralMs=${maxWakeDeferralMs}`, async t => {
+    const lifetime = new AbortController();
+    t.after(() => lifetime.abort());
+    const starts: number[] = [];
+    const runtime = {
+      beginSessionSync: async () => { starts.push(performance.now()); return { status: "started", completion: Promise.resolve("completed") }; },
+      waitForSessionSync: () => undefined,
+    } as unknown as QmdMemoryRuntime;
+    const coalescer = createCommitCoalescer({
+      agentId: "bill", stores: {} as never, runtime, runtimeInit: { cfg: {}, agentId: "bill" }, sessionSyncEnabled: true,
+      retry: { initialMs: 250, maxMs: 30_000 }, maxWakeDeferralMs, signal: lifetime.signal,
+      logger: { info() {}, warn() {}, error() {}, debug() {} } as never, warn: error => assert.fail(String(error)),
+    });
+    t.after(() => coalescer.cancelTimer());
+    // Wakes overlap so at least one is always in flight: the owed sync is never released by "last wake settled".
+    let release = coalescer.beginWake();
+    const committed = performance.now();
+    coalescer.queue(true);
+    for (let hop = 0; hop < 16; hop++) {
+      await delay(50);
+      const next = coalescer.beginWake();
+      release();
+      release = next;
+    }
+    const overlapEnded = performance.now();
+    if (maxWakeDeferralMs) {
+      assert.equal(starts.length, 1, "the owed sync ran while wakes were still in flight");
+      assert.ok(starts[0]! - committed >= maxWakeDeferralMs, "wakes still deferred the sync up to the bound");
+      assert.ok(starts[0]! < overlapEnded, "the bound, not the last wake settling, released the sync");
+    } else {
+      assert.equal(starts.length, 0, "0 keeps the sync deferred until every wake settles");
+    }
+    release();
+    await eventually(() => starts.length, count => count >= 1);
+    await delay(100);
+    assert.equal(starts.length, 1, "one owed commit runs exactly one sync");
+  });
 });
 
 test("syncRetryMs and syncRetryMaxMs configure the failed commit-sync backoff", async t => {
