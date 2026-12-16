@@ -3,7 +3,11 @@ import { isAbsolute } from "node:path";
 import { isRecord } from "./guards.js";
 import { MAX_TIMEOUT_MS } from "./long-timer.js";
 import {
+  DEFAULT_DECISIONS_ENDPOINT,
+  DEFAULT_DECISIONS_MODEL,
+  deriveExtractionsEndpoint,
   resolveDecisionConfig,
+  validateDecisionEndpoint,
 } from "@unblocklabs/decisions";
 import { resolveExtraction, type ExtractionConfig } from "./extraction-config.js";
 import { resolveFleetCommonsConfig, type FleetCommonsConfig } from "./fleet-commons.js";
@@ -74,6 +78,14 @@ export type DecisionModelPluginConfig = {
   timeoutMs: number;
 };
 
+export type ExtractionModelPluginConfig = {
+  endpoint?: string;
+  model?: string;
+  apiKey?: string;
+  apiKeyFile?: string;
+  timeoutMs?: number;
+};
+
 export const HOST_PROMPT_HOOK_TIMEOUT_MS = 15_000;
 export const WHISPERER_NAMES = ["memory", "skill", "people", "myTurn", "expectations", "safety"] as const;
 export type WhispererName = (typeof WHISPERER_NAMES)[number];
@@ -109,6 +121,7 @@ export type UnblockMemoryConfig = {
   syntheticInput?: SyntheticInputFilterConfig;
   analysis: { executable?: string };
   decisionModel: DecisionModelPluginConfig;
+  extractionModel?: ExtractionModelPluginConfig;
   qualityAudit: { enabled: boolean; corpora: readonly string[]; minNoise: number };
   evidenceReview: { enabled: boolean; corpora: readonly string[] };
   responseAudit: ResponseAuditConfig;
@@ -255,6 +268,73 @@ function resolveDecisionModel(value: unknown): DecisionModelPluginConfig {
     ...(resolved.apiKeyFile ? { apiKeyFile: resolved.apiKeyFile } : {}),
     timeoutMs: resolved.timeoutMs,
   };
+}
+
+const DEFAULT_EXTRACTIONS_ENDPOINT = deriveExtractionsEndpoint(DEFAULT_DECISIONS_ENDPOINT)!;
+
+function resolveExtractionModel(
+  value: unknown,
+  decisionModel: DecisionModelPluginConfig,
+): ExtractionModelPluginConfig | undefined {
+  const label = "extractionModel";
+  if (value === undefined) return undefined;
+  const config = checkedConfig(value, ["endpoint", "model", "apiKey", "apiKeyFile", "timeoutMs"], label);
+  const out: ExtractionModelPluginConfig = {};
+
+  if (config.endpoint !== undefined) {
+    let validated: string;
+    try {
+      validated = validateDecisionEndpoint(config.endpoint, "endpoint");
+    } catch (error) {
+      throw new Error(`unblock-memory ${label}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    const trimmedPath = new URL(validated).pathname.replace(/\/+$/u, "");
+    if (trimmedPath.endsWith("/systemone")) {
+      throw new Error(`unblock-memory ${label}: endpoint cannot use legacy /systemone path`);
+    }
+    out.endpoint = trimmedPath.endsWith("/decisions") ? deriveExtractionsEndpoint(validated)! : validated;
+  }
+
+  if (config.model !== undefined) {
+    if (typeof config.model !== "string" || !config.model.trim()) {
+      throw new Error(`unblock-memory ${label}: model must be a non-empty string`);
+    }
+    out.model = config.model.trim();
+  }
+
+  for (const field of ["apiKey", "apiKeyFile"] as const) {
+    const raw = config[field];
+    if (raw !== undefined && (typeof raw !== "string" || !raw.trim())) {
+      throw new Error(`unblock-memory ${label}: ${field} must be a non-empty string`);
+    }
+  }
+  const apiKey = typeof config.apiKey === "string" ? config.apiKey.trim() : undefined;
+  const apiKeyFile = typeof config.apiKeyFile === "string" ? config.apiKeyFile.trim() : undefined;
+  if (apiKey && /\s/u.test(apiKey)) {
+    throw new Error(`unblock-memory ${label}: apiKey must not contain whitespace`);
+  }
+  if (apiKey && apiKeyFile) {
+    throw new Error(`unblock-memory ${label}: accepts apiKey or apiKeyFile, not both`);
+  }
+  if (apiKeyFile && !isAbsolute(apiKeyFile)) {
+    throw new Error(`unblock-memory ${label}: apiKeyFile must be an absolute path`);
+  }
+  if (apiKey) out.apiKey = apiKey;
+  if (apiKeyFile) out.apiKeyFile = apiKeyFile;
+
+  if (config.timeoutMs !== undefined) {
+    out.timeoutMs = integer(config.timeoutMs, decisionModel.timeoutMs, `${label}.timeoutMs`, 1, 60_000);
+  }
+
+  const effectiveEndpoint = out.endpoint ?? deriveExtractionsEndpoint(decisionModel.endpoint);
+  const effectiveModel = out.model ?? decisionModel.model;
+  if (effectiveEndpoint === DEFAULT_EXTRACTIONS_ENDPOINT && effectiveModel.startsWith(`${DEFAULT_DECISIONS_MODEL}-`)) {
+    throw new Error(
+      `unblock-memory ${label}: model must use the alias "${DEFAULT_DECISIONS_MODEL}" for ${DEFAULT_EXTRACTIONS_ENDPOINT}`,
+    );
+  }
+
+  return Object.keys(out).length ? out : undefined;
 }
 
 const DEFAULT_RECIPE_HASH = "default";
@@ -736,7 +816,7 @@ export function resolveConfig(value: unknown, host: "openclaw" | "ooda" = "openc
   if (value === undefined || value === null) value = {};
   const config = checkedConfig(
     value,
-    ["corpora", "eventsTools", "retrieval", "keepEmbeddingModelWarm", "disablePlanCompletionCheck", "analysis", "people", "peoplePrimer", "skillWhisperer", "memoryWhisperer", "safetyWhisperer", "expectationsWhisperer", "myTurn", "decisionModel", "qualityAudit", "evidenceReview", "responseAudit", "insideOut", "extraction", "fleetCommons", "recallLedger", "steward", "whispererTriggers", "syntheticInput", "qmdMaintenance"],
+    ["corpora", "eventsTools", "retrieval", "keepEmbeddingModelWarm", "disablePlanCompletionCheck", "analysis", "people", "peoplePrimer", "skillWhisperer", "memoryWhisperer", "safetyWhisperer", "expectationsWhisperer", "myTurn", "decisionModel", "extractionModel", "qualityAudit", "evidenceReview", "responseAudit", "insideOut", "extraction", "fleetCommons", "recallLedger", "steward", "whispererTriggers", "syntheticInput", "qmdMaintenance"],
     "config",
   );
   const corpora = resolveCorpora(config.corpora, host === "ooda");
@@ -777,6 +857,8 @@ export function resolveConfig(value: unknown, host: "openclaw" | "ooda" = "openc
   if (fleetCommons.enabled && corpora.some(corpus => corpus.name === "fleet")) {
     throw new Error("unblock-memory fleetCommons reserves the derived corpus name fleet");
   }
+  const decisionModel = resolveDecisionModel(config.decisionModel);
+  const extractionModel = resolveExtractionModel(config.extractionModel, decisionModel);
   return { corpora, eventsTools: resolveEventsTools(config.eventsTools, corpora, host === "ooda"), retrieval,
     keepEmbeddingModelWarm, disablePlanCompletionCheck, analysis: analysisConfig, people, peoplePrimer, skillWhisperer,
     syntheticInput: resolveSyntheticInput(config.syntheticInput),
@@ -794,5 +876,6 @@ export function resolveConfig(value: unknown, host: "openclaw" | "ooda" = "openc
     recallLedger: resolveRecallLedger(config.recallLedger),
     qmdMaintenance: resolveQmdMaintenance(config.qmdMaintenance),
     steward: resolveStewardConfig(config.steward),
-    decisionModel: resolveDecisionModel(config.decisionModel) };
+    decisionModel,
+    ...(extractionModel ? { extractionModel } : {}) };
 }

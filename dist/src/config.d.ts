@@ -44,6 +44,13 @@ export type DecisionModelPluginConfig = {
     apiKeyFile?: string;
     timeoutMs: number;
 };
+export type ExtractionModelPluginConfig = {
+    endpoint?: string;
+    model?: string;
+    apiKey?: string;
+    apiKeyFile?: string;
+    timeoutMs?: number;
+};
 export declare const HOST_PROMPT_HOOK_TIMEOUT_MS = 15000;
 export declare const WHISPERER_NAMES: readonly ["memory", "skill", "people", "myTurn", "expectations", "safety"];
 export type WhispererName = (typeof WHISPERER_NAMES)[number];
@@ -97,6 +104,7 @@ export type UnblockMemoryConfig = {
         executable?: string;
     };
     decisionModel: DecisionModelPluginConfig;
+    extractionModel?: ExtractionModelPluginConfig;
     qualityAudit: {
         enabled: boolean;
         corpora: readonly string[];

@@ -1,4 +1,5 @@
 import type { UnblockMemoryConfig } from "./config.js";
+import type { HostDecisionCredential } from "./decision-client.js";
 import { emitFleetEvent } from "./fleet-events.js";
 import { FallbackSearchTracker } from "./fallback-search.js";
 import type { SkillCatalogEntry } from "./manager.js";
@@ -38,6 +39,7 @@ export declare function buildMemoryWhispererOptions(options: {
     telemetry: Pick<ReturnType<typeof createRecallTelemetry>, "trackCrystals" | "writer" | "brightness">;
     derivedAudienceKey?: NonNullable<MemoryWhispererOptions["derivedObservations"]>["audienceKey"];
     crystalAudience?: Pick<NonNullable<MemoryWhispererOptions["crystals"]>, "allAudiences" | "audienceKey">;
+    hostCredential?: HostDecisionCredential;
 }): MemoryWhispererOptions;
 type SkillCatalogRuntime<P> = {
     listSkills(params: P): Promise<SkillCatalogEntry[]>;

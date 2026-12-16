@@ -234,7 +234,7 @@ export function registerUnblockMemory(api) {
         // One gateway-start probe: otherwise a missing key only shows up as per-turn info-level credential skips.
         api.on("gateway_start", () => {
             void warnIfMemoryWhispererCredentialMissing({
-                config: whisperer, decisionModel: config.decisionModel,
+                config: whisperer, decisionModel: config.decisionModel, extractionModel: config.extractionModel,
                 resolve: () => resolveDecisionCredential(config.decisionModel), warn: message => api.logger.warn(message),
             }).catch(() => { });
         });

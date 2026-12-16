@@ -63,10 +63,12 @@ export function createRecallTelemetry(options) {
 }
 /** Build shared `registerMemoryWhisperer` options for OpenClaw and OODA hosts, preserving host-specific audience hooks. */
 export function buildMemoryWhispererOptions(options) {
-    const { config, dbPathForAgent, getCollectionGenerations, telemetry: { trackCrystals, writer, brightness }, derivedAudienceKey, crystalAudience } = options;
+    const { config, dbPathForAgent, getCollectionGenerations, telemetry: { trackCrystals, writer, brightness }, derivedAudienceKey, crystalAudience, hostCredential } = options;
     const whisperer = config.memoryWhisperer;
     return {
         syntheticInput: config.syntheticInput,
+        ...(config.extractionModel ? { extractionModel: config.extractionModel } : {}),
+        ...(hostCredential ? { hostCredential } : {}),
         ...(whisperer.derivedObservations ? {
             derivedObservations: {
                 dbPathForAgent,

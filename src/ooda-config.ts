@@ -159,6 +159,7 @@ export function resolveOodaConfig(host: ConfigHost, raw = host.pluginConfig) {
     ...full, corpora,
     analysis: withPaths(full.analysis, ["executable"]),
     decisionModel: withPaths(full.decisionModel, ["apiKeyFile"]),
+    extractionModel: withPaths(full.extractionModel, ["apiKeyFile"]),
     fleetCommons: withPaths(full.fleetCommons, ["apiKeyFile", "feedPath"]),
     steward: full.steward === undefined || steward ? {
       enabled: false, ...record(withPaths(steward, ["apiKeyFile"])),

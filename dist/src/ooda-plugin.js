@@ -20,7 +20,7 @@ import { registerMyTurn } from "./my-turn.js";
 import { registerSafetyWhisperer } from "./safety-whisperer.js";
 import { createExpectationsWhisperer } from "./expectations-whisperer.js";
 import { createExpectationSignals } from "./ooda-signals-bridge.js";
-import { promptDecisionCredential, resolveDecisionCredential } from "./decision-client.js";
+import { promptDecisionCredential, resolveDecisionCredential, resolveExtractionCredential, } from "./decision-client.js";
 import { HOT_PATH_BUSY_TIMEOUT_MS } from "./memory-database.js";
 import { nonBlank, record } from "./guards.js";
 import { createDisposableLongSignal, setLongInterval } from "./long-timer.js";
@@ -358,6 +358,7 @@ function instance(host, settings, diagnostics) {
             dbPathForAgent,
             getCollectionGenerations: (agentId, corpora) => runtime.committedCollectionGenerations({ cfg: i.cfg, agentId }, corpora),
             telemetry,
+            hostCredential,
             derivedAudienceKey: synthesisScope,
             crystalAudience: {
                 allAudiences: id => !settings.scopeFor(id),
@@ -427,7 +428,10 @@ function instance(host, settings, diagnostics) {
         signalsBridge?.start();
         // Once per started instance (a reload re-checks): otherwise a missing key only shows up as per-turn info skips.
         void track(warnIfMemoryWhispererCredentialMissing({
-            config: w, decisionModel: config.decisionModel, resolve: decisionCredential, hostProviders: hostCredential !== undefined,
+            config: w, decisionModel: config.decisionModel, extractionModel: config.extractionModel,
+            resolve: decisionCredential,
+            resolveExtraction: () => resolveExtractionCredential(config.decisionModel, config.extractionModel, hostCredential),
+            hostProviders: hostCredential !== undefined,
             warn: message => { if (!signal.aborted)
                 host.logger.warn(message); },
         })).catch(warn);

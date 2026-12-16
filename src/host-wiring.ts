@@ -1,5 +1,6 @@
 import { DEFAULTS } from "./defaults.js";
 import type { UnblockMemoryConfig } from "./config.js";
+import type { HostDecisionCredential } from "./decision-client.js";
 import { emitFleetEvent } from "./fleet-events.js";
 import { FallbackSearchTracker } from "./fallback-search.js";
 import { nonBlank } from "./guards.js";
@@ -86,12 +87,15 @@ export function buildMemoryWhispererOptions(options: {
   telemetry: Pick<ReturnType<typeof createRecallTelemetry>, "trackCrystals" | "writer" | "brightness">;
   derivedAudienceKey?: NonNullable<MemoryWhispererOptions["derivedObservations"]>["audienceKey"];
   crystalAudience?: Pick<NonNullable<MemoryWhispererOptions["crystals"]>, "allAudiences" | "audienceKey">;
+  hostCredential?: HostDecisionCredential;
 }): MemoryWhispererOptions {
   const { config, dbPathForAgent, getCollectionGenerations, telemetry: { trackCrystals, writer, brightness },
-    derivedAudienceKey, crystalAudience } = options;
+    derivedAudienceKey, crystalAudience, hostCredential } = options;
   const whisperer = config.memoryWhisperer;
   return {
     syntheticInput: config.syntheticInput,
+    ...(config.extractionModel ? { extractionModel: config.extractionModel } : {}),
+    ...(hostCredential ? { hostCredential } : {}),
     ...(whisperer.derivedObservations ? {
       derivedObservations: {
         dbPathForAgent,

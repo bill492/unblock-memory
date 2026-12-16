@@ -1050,3 +1050,49 @@ test("insideOut, extraction and responseAudit reject an explicit null for every 
     }
   }
 });
+
+test("extractionModel stores validated overrides, normalizes /decisions to /extractions, and stays aligned with manifest schema", async () => {
+  const validate = await manifestValidator("unblock-memory:test:extraction-model");
+  assert.equal(resolveConfig({}).extractionModel, undefined);
+  assert.equal(resolveConfig({ extractionModel: {} }).extractionModel, undefined);
+
+  const normalized = resolveConfig({
+    decisionModel: { endpoint: "https://codex.unblocklabs.ai/v1/decisions", model: "openai/gpt-6-luna-decisions" },
+    extractionModel: { endpoint: "https://codex.unblocklabs.ai/v1/decisions", model: "liquid/d1.2-ultra", timeoutMs: 8000 },
+  });
+  assert.deepEqual(normalized.extractionModel, {
+    endpoint: "https://codex.unblocklabs.ai/v1/extractions",
+    model: "liquid/d1.2-ultra",
+    timeoutMs: 8000,
+  });
+
+  const literal = resolveConfig({
+    extractionModel: { endpoint: "http://127.0.0.1:18820/custom-extract", model: "LiquidAI/d1-2B-MLX-8bit", apiKeyFile: "/tmp/ext.env" },
+  });
+  assert.deepEqual(literal.extractionModel, {
+    endpoint: "http://127.0.0.1:18820/custom-extract",
+    model: "LiquidAI/d1-2B-MLX-8bit",
+    apiKeyFile: "/tmp/ext.env",
+  });
+  assert.equal(validate({ extractionModel: literal.extractionModel }).ok, true);
+
+  for (const invalid of [
+    { enabled: true },
+    { apiKey: "a", apiKeyFile: "/tmp/ext.env" },
+    { timeoutMs: 0 },
+    { timeoutMs: 60_001 },
+    { endpoint: "http://example.com/v1/extractions" },
+    { extra: 1 },
+  ]) {
+    assert.equal(validate({ extractionModel: invalid }).ok, false, JSON.stringify(invalid));
+    assert.throws(() => resolveConfig({ extractionModel: invalid }), /extractionModel/u, JSON.stringify(invalid));
+  }
+  for (const invalid of [
+    { endpoint: "https://api.typesafe.ai/v1/systemone" },
+    { apiKeyFile: "relative/ext.env" },
+    { apiKey: "has space" },
+    { endpoint: "https://codex.unblocklabs.ai/v1/extractions", model: "liquid/d1.2-ultra-20261116" },
+  ]) {
+    assert.throws(() => resolveConfig({ extractionModel: invalid }), /extractionModel/u, JSON.stringify(invalid));
+  }
+});

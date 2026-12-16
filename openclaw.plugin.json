@@ -1,7 +1,7 @@
 {
   "id": "unblock-memory",
   "name": "Unblock Memory",
-  "version": "0.31.15",
+  "version": "0.31.16",
   "description": "Indexes, retrieves, and analyzes configured workspace memory with existing QMD vectors.",
   "kind": "memory",
   "activation": {
@@ -176,6 +176,26 @@
     "decisionModel.apiKeyFile": {
       "label": "Decision API Key File",
       "help": "Absolute path to a plaintext API key or a dotenv file (CODEX_LB_API_KEY, or DECISION_MODEL_API_KEY for custom endpoints). Use a key for the configured endpoint."
+    },
+    "extractionModel.endpoint": {
+      "label": "Extraction Model Endpoint",
+      "help": "Optional separate HTTPS (or loopback HTTP) extraction API endpoint (either /v1/extractions or a /v1/decisions base URL). Inherits from decisionModel.endpoint when omitted."
+    },
+    "extractionModel.model": {
+      "label": "Extraction Model ID",
+      "help": "Optional separate model alias sent to /v1/extractions (e.g. liquid/d1.2-ultra while decisionModel uses openai/gpt-6-luna-decisions). Inherits decisionModel.model when omitted."
+    },
+    "extractionModel.apiKey": {
+      "label": "Extraction API Key",
+      "sensitive": true
+    },
+    "extractionModel.timeoutMs": {
+      "label": "Extraction Request Timeout",
+      "help": "Optional per-request timeout for Memory Whisperer v2 topic extraction (1..60000 ms). When explicitly set, overrides the default extractTimeoutMs stage cap and expands extraction's planning deadline (still bounded by the turn timeout). When omitted, uses memoryWhisperer.extractTimeoutMs capped by decisionModel.timeoutMs."
+    },
+    "extractionModel.apiKeyFile": {
+      "label": "Extraction API Key File",
+      "help": "Optional absolute path to a plaintext API key or dotenv file for the extraction endpoint. When omitted, shares decisionModel credentials only on the same origin."
     },
     "keepEmbeddingModelWarm": {
       "label": "Keep Embedding Model Warm",
@@ -1119,6 +1139,40 @@
             "type": "boolean",
             "default": true
           },
+          "endpoint": {
+            "type": "string",
+            "format": "uri",
+            "pattern": "^[Hh][Tt][Tt][Pp](?:[Ss]://(?:\\[[0-9A-Fa-f:.]+\\]|[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?\\.?)|://(?:[Ll][Oo][Cc][Aa][Ll][Hh][Oo][Ss][Tt]|127\\.0\\.0\\.1|\\[::1\\]))(?::\\d+)?(?:/[^\\s?#]*)?$"
+          },
+          "model": {
+            "type": "string",
+            "pattern": "\\S"
+          },
+          "apiKey": {
+            "type": "string",
+            "pattern": "\\S"
+          },
+          "apiKeyFile": {
+            "type": "string",
+            "pattern": "\\S"
+          },
+          "timeoutMs": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 60000
+          }
+        }
+      },
+      "extractionModel": {
+        "type": "object",
+        "additionalProperties": false,
+        "not": {
+          "required": [
+            "apiKey",
+            "apiKeyFile"
+          ]
+        },
+        "properties": {
           "endpoint": {
             "type": "string",
             "format": "uri",

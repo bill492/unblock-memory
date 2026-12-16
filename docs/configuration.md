@@ -154,6 +154,7 @@ Decision pack limits use `*StateBytes` or `*PayloadBytes`. The five previous
 values must agree.
 
 All plugin decision-model features use `plugins.entries.unblock-memory.config.decisionModel`.
+For `/v1/extractions` calls (Memory Whisperer v2 topic extraction and background memory extraction proposals), you can optionally configure `plugins.entries.unblock-memory.config.extractionModel` to route extractions to a separate endpoint, model, or credential (for example, `decisionModel.model: "openai/gpt-6-luna-decisions"` paired with `extractionModel.model: "liquid/d1.2-ultra"`).
 Older provider config keys are rejected. When upgrading, remove the old block and
 configure a credential for the endpoint you intend to use; do not copy the old key into the default route.
 
@@ -505,6 +506,11 @@ contract; these tables explain their effects.
 | `decisionModel.apiKey` | Unset | Explicit inline key; mutually exclusive with key file; prefer file |
 | `decisionModel.apiKeyFile` | Unset | Absolute plaintext-key or dotenv file; reread at credential resolution. If missing, no fallback |
 | `decisionModel.timeoutMs` | `4000` | 1–60,000 ms per request (Decisions SDK limit); features with a shorter deadline stop earlier. |
+| `extractionModel.endpoint` | Derived from `decisionModel.endpoint` | Optional separate HTTPS or loopback HTTP `/v1/extractions` endpoint (trailing `/decisions` is normalized to `/extractions`; `/systemone` is rejected). |
+| `extractionModel.model` | `decisionModel.model` | Optional separate model alias for `/v1/extractions` (Memory Whisperer v2 topic extraction + background memory extraction proposals). Swapping `decisionModel.model` or `extractionModel.model` resumes background extraction checkpoints in place without replaying history. |
+| `extractionModel.apiKey` | Unset | Optional inline API key for `extractionModel.endpoint` (mutually exclusive with `extractionModel.apiKeyFile`). |
+| `extractionModel.apiKeyFile` | Unset | Optional absolute plaintext-key or dotenv file for `extractionModel.endpoint`. When omitted, shares `decisionModel` credentials only when both endpoints share the exact same origin; cross-origin extraction never leaks `decisionModel` credentials. |
+| `extractionModel.timeoutMs` | Unset (uses `memoryWhisperer.extractTimeoutMs`, capped by `decisionModel.timeoutMs`) | Optional 1–60,000 ms per-request timeout for Memory Whisperer v2 topic extraction. When explicitly set, overrides the default `extractTimeoutMs` stage cap and expands extraction's planning deadline (still bounded by the turn timeout). |
 | `skillWhisperer.enabled` | `true` with a `skills` corpus, else `false` | Needs appropriate host hook access; fixed 3-second total deadline; `false` opts out. An explicit `true` without a skills corpus logs a warning and stays inactive |
 | `skillWhisperer.historyMessages` | `5` | Nonnegative integer; prior visible messages used for routing |
 | `skillWhisperer.minScore` | `0.5` | 0–1, **local vector fallback only**, ignored for decision model shortlist admission |
