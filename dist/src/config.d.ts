@@ -8,6 +8,7 @@ import { type InsideOutConfig } from "./inside-out-config.js";
 import { type SafetyWhispererConfig } from "./safety-config.js";
 import { type MyTurnConfig } from "./my-turn.js";
 import type { RecallLedgerConfig } from "./recall-ledger.js";
+import type { QmdMaintenanceConfig } from "./manager.js";
 import { type StewardConfig } from "./steward-config.js";
 import { type SyntheticInputFilterConfig } from "./synthetic-input.js";
 import { type ExpectationsWhispererConfig } from "./expectations-whisperer.js";
@@ -182,6 +183,8 @@ export type UnblockMemoryConfig = {
     expectationsWhisperer: ExpectationsWhispererConfig;
     whispererTriggers: WhispererTriggersConfig;
     recallLedger: RecallLedgerConfig;
+    /** QMD index purge maintenance (FTS optimize coalescing, VACUUM policy); never weakens what a purge erases. */
+    qmdMaintenance: QmdMaintenanceConfig;
     /** Off unless configured: `deep_thought` curator and People shadow adjudication. */
     steward: StewardConfig;
 };

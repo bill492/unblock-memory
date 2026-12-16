@@ -482,6 +482,23 @@ function resolveRecallLedger(value) {
         maxTurnContexts: integer(config.maxTurnContexts, DEFAULTS.recallLedger.defaultMaxTurnContexts, "recallLedger.maxTurnContexts", 0),
         maxBusyRetries: integer(config.maxBusyRetries, DEFAULTS.recallLedger.maxBusyRetries, "recallLedger.maxBusyRetries", 0) };
 }
+function resolveQmdMaintenance(value) {
+    const defaults = DEFAULTS.qmdMaintenance;
+    const config = checkedConfig(value === undefined ? {} : value, Object.keys(defaults), "qmdMaintenance");
+    const ratio = config.vacuumMinFreelistRatio ?? defaults.vacuumMinFreelistRatio;
+    return {
+        // `0` = optimize on every strict append, as before coalescing.
+        supersededOptimizeIntervalMs: integer(config.supersededOptimizeIntervalMs, defaults.supersededOptimizeIntervalMs, "qmdMaintenance.supersededOptimizeIntervalMs"),
+        // `0` = never VACUUM for freelist bloat alone (debt that owes a VACUUM still gets one).
+        vacuumMinFreelistRatio: probability(ratio, "unblock-memory qmdMaintenance.vacuumMinFreelistRatio"),
+        // `0` = no cooldown between freelist VACUUMs.
+        vacuumCooldownMs: integer(config.vacuumCooldownMs, defaults.vacuumCooldownMs, "qmdMaintenance.vacuumCooldownMs"),
+        // `0` = return every free page on each withdrawal.
+        incrementalVacuumPages: integer(config.incrementalVacuumPages, defaults.incrementalVacuumPages, "qmdMaintenance.incrementalVacuumPages"),
+        // `0` = close() waits for a deferred FTS optimize to finish.
+        shutdownFlushTimeoutMs: integer(config.shutdownFlushTimeoutMs, defaults.shutdownFlushTimeoutMs, "qmdMaintenance.shutdownFlushTimeoutMs", 0, MAX_TIMEOUT_MS),
+    };
+}
 function resolveChatTypes(value, ooda, field) {
     const allowed = ooda ? OODA_CHAT_TYPES : CHAT_TYPES;
     const isChatType = (type) => allowed.some(valid => valid === type);
@@ -530,7 +547,7 @@ function resolveEventsTools(value, corpora, ooda) {
 export function resolveConfig(value, host = "openclaw", importedCorpora = []) {
     if (value === undefined || value === null)
         value = {};
-    const config = checkedConfig(value, ["corpora", "eventsTools", "retrieval", "keepEmbeddingModelWarm", "disablePlanCompletionCheck", "analysis", "people", "peoplePrimer", "skillWhisperer", "memoryWhisperer", "safetyWhisperer", "expectationsWhisperer", "myTurn", "decisionModel", "qualityAudit", "evidenceReview", "responseAudit", "insideOut", "extraction", "fleetCommons", "recallLedger", "steward", "whispererTriggers", "syntheticInput"], "config");
+    const config = checkedConfig(value, ["corpora", "eventsTools", "retrieval", "keepEmbeddingModelWarm", "disablePlanCompletionCheck", "analysis", "people", "peoplePrimer", "skillWhisperer", "memoryWhisperer", "safetyWhisperer", "expectationsWhisperer", "myTurn", "decisionModel", "qualityAudit", "evidenceReview", "responseAudit", "insideOut", "extraction", "fleetCommons", "recallLedger", "steward", "whispererTriggers", "syntheticInput", "qmdMaintenance"], "config");
     const corpora = resolveCorpora(config.corpora, host === "ooda");
     const rawRetrieval = checkedConfig(config.retrieval === undefined ? {} : config.retrieval, Object.keys(RETRIEVAL_DEFAULTS), "retrieval");
     const retrieval = {
@@ -586,6 +603,7 @@ export function resolveConfig(value, host = "openclaw", importedCorpora = []) {
         expectationsWhisperer: resolveExpectationsWhisperer(config.expectationsWhisperer),
         whispererTriggers: resolveWhispererTriggers(config.whispererTriggers),
         recallLedger: resolveRecallLedger(config.recallLedger),
+        qmdMaintenance: resolveQmdMaintenance(config.qmdMaintenance),
         steward: resolveStewardConfig(config.steward),
         decisionModel: resolveDecisionModel(config.decisionModel) };
 }

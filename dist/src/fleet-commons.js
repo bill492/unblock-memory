@@ -737,7 +737,7 @@ async function projectSync(options, db, prepared, store, origin, generation, inl
         // acknowledges the withdrawal below.
         await syncProjectedOwingPurge(store, FLEET_COMMONS_COLLECTION, documents, {
             embed: inlineEmbed, chunkStrategy: "semantic", cleanup: true, ...(options.signal ? { signal: options.signal } : {}),
-        });
+        }, options.maintenance);
         options.signal?.throwIfAborted();
     }
     return commit;

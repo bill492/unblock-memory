@@ -220,6 +220,13 @@
     "watchRetries": 1,
     "maxDuplicateGroups": 10
   },
+  "qmdMaintenance": {
+    "supersededOptimizeIntervalMs": 600000,
+    "vacuumMinFreelistRatio": 0.25,
+    "vacuumCooldownMs": 86400000,
+    "incrementalVacuumPages": 256,
+    "shutdownFlushTimeoutMs": 5000
+  },
   "analysis": {
     "memberExcerptMaxBytes": 2000,
     "totalExcerptMaxBytes": 12000,

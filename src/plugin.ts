@@ -174,6 +174,7 @@ export function registerUnblockMemory(api: OpenClawPluginApi): void {
     syntheticInput: config.syntheticInput,
     recallLedgerEnabled: config.recallLedger.enabled,
     candidatesPerLane: config.retrieval.candidatesPerLane,
+    qmdMaintenance: config.qmdMaintenance,
   });
   responseTranscriptWorkers = runtime.responseTranscriptWorkers;
   registerExtraction(api, config, runtime);

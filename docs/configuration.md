@@ -489,6 +489,11 @@ contract; these tables explain their effects.
 | `retrieval.candidatesPerLane` | `10` | Per-lane candidate budget (`0` = unlimited). |
 | `keepEmbeddingModelWarm` | `true` | Retain embedding model/context after first use; false allows five-minute idle disposal |
 | `analysis.executable` | Unset | Optional absolute local worker path; enables ability to recluster, not automatic scheduling |
+| `qmdMaintenance.supersededOptimizeIntervalMs` | `600000` | Coalesces FTS optimize + WAL truncation after strict appends (new session turns), which remove no indexed text, to one per interval; in-place rewrites, redactions and withdrawals always optimize immediately. `0` = every append |
+| `qmdMaintenance.vacuumMinFreelistRatio` | `0.25` | Full VACUUM once free pages reach this share of the index (`0` = never for bloat alone). Withdrawals never VACUUM: every connection runs `secure_delete`, so FTS optimize and WAL truncation erase them; a mutation on a connection without `secure_delete` still gets one |
+| `qmdMaintenance.vacuumCooldownMs` | `86400000` | Minimum time between freelist VACUUMs, persisted in the index; `0` = no cooldown |
+| `qmdMaintenance.incrementalVacuumPages` | `256` | Free pages each withdrawal returns to the OS on an incremental auto-vacuum index (new indexes, or any index after its next full VACUUM); `0` = all |
+| `qmdMaintenance.shutdownFlushTimeoutMs` | `5000` | Shutdown wait for a deferred FTS optimize before the next start runs it; `0` = until done |
 
 ## Decision model and whisperers
 

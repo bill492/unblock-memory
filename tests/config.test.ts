@@ -83,6 +83,32 @@ async function manifestValidator(cacheKey: string) {
   });
 }
 
+test("qmdMaintenance resolves production defaults, accepts 0 sentinels and rejects invalid values on both surfaces", async () => {
+  const validate = await manifestValidator("unblock-memory:test:qmd-maintenance");
+  assert.deepEqual(resolveConfig({}).qmdMaintenance, {
+    supersededOptimizeIntervalMs: 600_000, vacuumMinFreelistRatio: 0.25, vacuumCooldownMs: 86_400_000,
+    incrementalVacuumPages: 256, shutdownFlushTimeoutMs: 5000,
+  });
+  assert.deepEqual(resolveConfig({}).qmdMaintenance, { ...DEFAULTS.qmdMaintenance });
+  const zeros = { supersededOptimizeIntervalMs: 0, vacuumMinFreelistRatio: 0, vacuumCooldownMs: 0, incrementalVacuumPages: 0,
+    shutdownFlushTimeoutMs: 0 };
+  for (const qmdMaintenance of [zeros, { vacuumMinFreelistRatio: 1 }, { supersededOptimizeIntervalMs: 60_000 }]) {
+    const valid = validate({ qmdMaintenance });
+    assert.equal(valid.ok, true, JSON.stringify(valid.errors));
+    assert.deepEqual(resolveConfig({ qmdMaintenance }).qmdMaintenance, { ...DEFAULTS.qmdMaintenance, ...qmdMaintenance });
+  }
+  for (const invalid of [null, [], { supersededOptimizeIntervalMs: -1 }, { supersededOptimizeIntervalMs: 1.5 },
+    { vacuumMinFreelistRatio: -0.1 }, { vacuumMinFreelistRatio: 1.5 }, { vacuumMinFreelistRatio: "0.25" },
+    { vacuumCooldownMs: -1 }, { incrementalVacuumPages: -1 }, { incrementalVacuumPages: 2.5 },
+    { shutdownFlushTimeoutMs: 2_147_483_648 }, { extra: 1 }]) {
+    assert.equal(validate({ qmdMaintenance: invalid }).ok, false, JSON.stringify(invalid));
+    assert.throws(() => resolveConfig({ qmdMaintenance: invalid }), /qmdMaintenance/, JSON.stringify(invalid));
+  }
+  // NaN is not JSON, but a programmatic config can still carry it.
+  assert.throws(() => resolveConfig({ qmdMaintenance: { vacuumMinFreelistRatio: Number.NaN } }), /qmdMaintenance/);
+  assert.throws(() => resolveConfig({ qmdMaintenance: { vacuumCooldownMs: Number.NaN } }), /qmdMaintenance/);
+});
+
 test("event tool config inherits the session ACL, rejects invalid settings, and preserves unlimited caps", async () => {
   const validate = await manifestValidator("unblock-memory:test:events-tools");
   const corpora = [...DEFAULT_CORPORA, { name: "sessions", kind: "sessions", chatTypes: ["direct"] }];

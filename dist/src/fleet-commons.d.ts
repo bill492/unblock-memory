@@ -1,6 +1,7 @@
 import type { QMDStore } from "@unblocklabs/qmd";
 import { DatabaseSync } from "node:sqlite";
 import type { CorpusMemorySearchResult } from "./contracts.js";
+import { type QmdMaintenanceOptions } from "./qmd-purge-debt.js";
 export declare const FLEET_COMMONS_COLLECTION = "unblock-fleet";
 export declare const FLEET_COMMONS_PREFIX = "qmd://unblock-fleet/";
 declare const FLEET_COMMONS_CATEGORIES: readonly ["tool_pitfall", "api_workaround", "platform_outage", "procedure"];
@@ -96,6 +97,8 @@ export type FleetCommonsSyncOptions = Pick<FleetCommonsHygieneOptions, "forbidde
     embed?: boolean;
     fetchImpl?: typeof fetch;
     signal?: AbortSignal;
+    /** The index owner's QMD purge maintenance policy (immediate compaction when unset). */
+    maintenance?: QmdMaintenanceOptions;
 } & ({
     store: FleetCommonsProjectionStore;
 } | {

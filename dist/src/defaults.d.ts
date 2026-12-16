@@ -227,6 +227,13 @@ export declare const DEFAULTS: ReadonlyDefaults<{
         watchRetries: number;
         maxDuplicateGroups: number;
     };
+    qmdMaintenance: {
+        supersededOptimizeIntervalMs: number;
+        vacuumMinFreelistRatio: number;
+        vacuumCooldownMs: number;
+        incrementalVacuumPages: number;
+        shutdownFlushTimeoutMs: number;
+    };
     analysis: {
         memberExcerptMaxBytes: number;
         totalExcerptMaxBytes: number;

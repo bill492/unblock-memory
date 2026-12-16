@@ -281,6 +281,7 @@ function instance(host: OodaHostContext, settings: Settings, diagnostics: Whispe
     keepEmbeddingModelWarm: config.keepEmbeddingModelWarm, analysisExecutable: config.analysis.executable,
     extraction: config.extraction, fleetCommons: config.fleetCommons, syntheticInput: config.syntheticInput,
     recallLedgerEnabled: config.recallLedger.enabled, candidatesPerLane: config.retrieval.candidatesPerLane, onError: warn,
+    qmdMaintenance: config.qmdMaintenance,
     sessionScope,
     legacyRecall: context => !settings.scopeFor(context?.oodaConversationId),
     sessionCurrent: indexed => {

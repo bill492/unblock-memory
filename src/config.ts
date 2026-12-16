@@ -14,6 +14,7 @@ import { resolveInsideOut, type InsideOutConfig } from "./inside-out-config.js";
 import { resolveSafetyWhisperer, type SafetyWhispererConfig } from "./safety-config.js";
 import { resolveMyTurn, type MyTurnConfig } from "./my-turn.js";
 import type { RecallLedgerConfig } from "./recall-ledger.js";
+import type { QmdMaintenanceConfig } from "./manager.js";
 import { resolveStewardConfig, type StewardConfig } from "./steward-config.js";
 import { SYNTHETIC_INPUT_FAMILIES, type SyntheticInputFilterConfig } from "./synthetic-input.js";
 import { EXPECTATIONS_WHISPERER_DEFAULTS, type ExpectationsWhispererConfig } from "./expectations-whisperer.js";
@@ -176,6 +177,8 @@ export type UnblockMemoryConfig = {
   expectationsWhisperer: ExpectationsWhispererConfig;
   whispererTriggers: WhispererTriggersConfig;
   recallLedger: RecallLedgerConfig;
+  /** QMD index purge maintenance (FTS optimize coalescing, VACUUM policy); never weakens what a purge erases. */
+  qmdMaintenance: QmdMaintenanceConfig;
   /** Off unless configured: `deep_thought` curator and People shadow adjudication. */
   steward: StewardConfig;
 };
@@ -657,6 +660,27 @@ function resolveRecallLedger(value: unknown): RecallLedgerConfig {
     maxBusyRetries: integer(config.maxBusyRetries, DEFAULTS.recallLedger.maxBusyRetries, "recallLedger.maxBusyRetries", 0) };
 }
 
+function resolveQmdMaintenance(value: unknown): QmdMaintenanceConfig {
+  const defaults = DEFAULTS.qmdMaintenance;
+  const config = checkedConfig(value === undefined ? {} : value, Object.keys(defaults), "qmdMaintenance");
+  const ratio = config.vacuumMinFreelistRatio ?? defaults.vacuumMinFreelistRatio;
+  return {
+    // `0` = optimize on every strict append, as before coalescing.
+    supersededOptimizeIntervalMs: integer(config.supersededOptimizeIntervalMs, defaults.supersededOptimizeIntervalMs,
+      "qmdMaintenance.supersededOptimizeIntervalMs"),
+    // `0` = never VACUUM for freelist bloat alone (debt that owes a VACUUM still gets one).
+    vacuumMinFreelistRatio: probability(ratio, "unblock-memory qmdMaintenance.vacuumMinFreelistRatio"),
+    // `0` = no cooldown between freelist VACUUMs.
+    vacuumCooldownMs: integer(config.vacuumCooldownMs, defaults.vacuumCooldownMs, "qmdMaintenance.vacuumCooldownMs"),
+    // `0` = return every free page on each withdrawal.
+    incrementalVacuumPages: integer(config.incrementalVacuumPages, defaults.incrementalVacuumPages,
+      "qmdMaintenance.incrementalVacuumPages"),
+    // `0` = close() waits for a deferred FTS optimize to finish.
+    shutdownFlushTimeoutMs: integer(config.shutdownFlushTimeoutMs, defaults.shutdownFlushTimeoutMs,
+      "qmdMaintenance.shutdownFlushTimeoutMs", 0, MAX_TIMEOUT_MS),
+  };
+}
+
 function resolveChatTypes(value: unknown, ooda: boolean, field: string): ChatType[] {
   const allowed = ooda ? OODA_CHAT_TYPES : CHAT_TYPES;
   const isChatType = (type: unknown): type is ChatType => allowed.some(valid => valid === type);
@@ -712,7 +736,7 @@ export function resolveConfig(value: unknown, host: "openclaw" | "ooda" = "openc
   if (value === undefined || value === null) value = {};
   const config = checkedConfig(
     value,
-    ["corpora", "eventsTools", "retrieval", "keepEmbeddingModelWarm", "disablePlanCompletionCheck", "analysis", "people", "peoplePrimer", "skillWhisperer", "memoryWhisperer", "safetyWhisperer", "expectationsWhisperer", "myTurn", "decisionModel", "qualityAudit", "evidenceReview", "responseAudit", "insideOut", "extraction", "fleetCommons", "recallLedger", "steward", "whispererTriggers", "syntheticInput"],
+    ["corpora", "eventsTools", "retrieval", "keepEmbeddingModelWarm", "disablePlanCompletionCheck", "analysis", "people", "peoplePrimer", "skillWhisperer", "memoryWhisperer", "safetyWhisperer", "expectationsWhisperer", "myTurn", "decisionModel", "qualityAudit", "evidenceReview", "responseAudit", "insideOut", "extraction", "fleetCommons", "recallLedger", "steward", "whispererTriggers", "syntheticInput", "qmdMaintenance"],
     "config",
   );
   const corpora = resolveCorpora(config.corpora, host === "ooda");
@@ -768,6 +792,7 @@ export function resolveConfig(value: unknown, host: "openclaw" | "ooda" = "openc
     expectationsWhisperer: resolveExpectationsWhisperer(config.expectationsWhisperer),
     whispererTriggers: resolveWhispererTriggers(config.whispererTriggers),
     recallLedger: resolveRecallLedger(config.recallLedger),
+    qmdMaintenance: resolveQmdMaintenance(config.qmdMaintenance),
     steward: resolveStewardConfig(config.steward),
     decisionModel: resolveDecisionModel(config.decisionModel) };
 }

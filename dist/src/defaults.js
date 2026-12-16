@@ -13,6 +13,7 @@ const probabilities = new Set([
     "defaultMinProbability", "minClaimSupport", "minRedundancy", "minClusterConfidence",
     "defaultMinNoise", "triageNoiseThreshold", "triageEvidenceHigh", "triageEvidenceLow",
     "primerUncertainFloor", "scoreHigh", "scoreLow", "gateMinScore", "corpusMinScore", "planningTurnShare",
+    "vacuumMinFreelistRatio",
 ]);
 const deprecatedKeys = {
     extraction: {
@@ -102,6 +103,13 @@ const ranges = {
     "sessionSync.maxWakeDeferralMs": [0, TIMER],
     "startup.jitterMaxMs": [0, TIMER],
     "sqlite.hotPathBusyTimeoutMs": [0, TIMER],
+    // Compared against wall-clock deltas (never armed as timers): `0` = immediate / no cooldown.
+    "qmdMaintenance.supersededOptimizeIntervalMs": [0, COUNT],
+    "qmdMaintenance.vacuumCooldownMs": [0, COUNT],
+    // `0` = return every free page.
+    "qmdMaintenance.incrementalVacuumPages": [0, COUNT],
+    // `0` = wait for the deferred FTS optimize to finish.
+    "qmdMaintenance.shutdownFlushTimeoutMs": [0, TIMER],
 };
 function readJson(path) {
     try {

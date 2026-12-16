@@ -758,6 +758,20 @@ test("syncRetryMs and syncRetryMaxMs configure the failed commit-sync backoff", 
   }
 });
 
+test("OODA plugin config resolves and validates qmdMaintenance like the OpenClaw surface", async t => {
+  const h = await oodaMemory(t);
+  const resolve = (qmdMaintenance: unknown) =>
+    resolveOodaConfig({ ...h.host, pluginConfig: { ...h.host.pluginConfig, qmdMaintenance } }).config.qmdMaintenance;
+  assert.equal(resolveOodaConfig(h.host).config.qmdMaintenance.supersededOptimizeIntervalMs, 600_000);
+  assert.deepEqual(resolve({ supersededOptimizeIntervalMs: 0, vacuumMinFreelistRatio: 0.5, vacuumCooldownMs: 0, incrementalVacuumPages: 0 }), {
+    supersededOptimizeIntervalMs: 0, vacuumMinFreelistRatio: 0.5, vacuumCooldownMs: 0, incrementalVacuumPages: 0,
+    shutdownFlushTimeoutMs: 5000,
+  });
+  for (const invalid of [{ vacuumMinFreelistRatio: 2 }, { vacuumCooldownMs: -1 }, { incrementalVacuumPages: 0.5 }, { unknown: 1 }]) {
+    assert.throws(() => resolve(invalid), /qmdMaintenance/u, JSON.stringify(invalid));
+  }
+});
+
 test("a throwing OODA disposer does not skip later cleanup or strand the replacement", async t => {
   const h = await oodaMemory(t);
   const subscribe = h.host.transcripts.onCommitted.bind(h.host.transcripts);

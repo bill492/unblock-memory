@@ -115,6 +115,8 @@ test("closes an unassigned QMD store when early schema setup fails and blocks re
   const closed: QMDStore["internal"]["db"][] = [];
   let failClose = false;
   t.mock.method(prototype, "close", function (this: QMDStore["internal"]["db"]) {
+    // Only store connections count: the pre-open FTS fingerprint read uses (and closes) a read-only handle.
+    if ((this as unknown as { readonly: boolean }).readonly) return close.call(this);
     closed.push(this);
     if (failClose) throw new Error("cleanup failed too");
     close.call(this);

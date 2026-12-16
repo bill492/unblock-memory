@@ -11,7 +11,7 @@ import { isSqliteBusy } from "./sqlite-busy.js";
 import type { CorpusMemorySearchResult } from "./contracts.js";
 import { isHttpsOrLoopbackUrl, isRecord, nonBlank } from "./guards.js";
 import { jsonHash } from "./json-hash.js";
-import { syncProjectedOwingPurge } from "./qmd-purge-debt.js";
+import { syncProjectedOwingPurge, type QmdMaintenanceOptions } from "./qmd-purge-debt.js";
 import { ensureSchemaUnderWriteLock, immediateTransaction, openMemoryDatabase, tableExists } from "./memory-database.js";
 import { createDisposableLongSignal } from "./long-timer.js";
 import { loadQmdEmbedding } from "./extraction-index.js";
@@ -455,6 +455,8 @@ export type FleetCommonsSyncOptions = Pick<FleetCommonsHygieneOptions, "forbidde
   embed?: boolean;
   fetchImpl?: typeof fetch;
   signal?: AbortSignal;
+  /** The index owner's QMD purge maintenance policy (immediate compaction when unset). */
+  maintenance?: QmdMaintenanceOptions;
 } & ({ store: FleetCommonsProjectionStore } | {
   /**
    * Runs only the SQLite replace and QMD projection (e.g. inside a manager's write queue). The feed fetch and its
@@ -767,7 +769,7 @@ async function projectSync(options: FleetCommonsSyncOptions, db: DatabaseSync, p
     // acknowledges the withdrawal below.
     await syncProjectedOwingPurge(store, FLEET_COMMONS_COLLECTION, documents, {
       embed: inlineEmbed, chunkStrategy: "semantic", cleanup: true, ...(options.signal ? { signal: options.signal } : {}),
-    });
+    }, options.maintenance);
     options.signal?.throwIfAborted();
   }
   return commit;

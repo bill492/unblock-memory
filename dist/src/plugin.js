@@ -164,6 +164,7 @@ export function registerUnblockMemory(api) {
         syntheticInput: config.syntheticInput,
         recallLedgerEnabled: config.recallLedger.enabled,
         candidatesPerLane: config.retrieval.candidatesPerLane,
+        qmdMaintenance: config.qmdMaintenance,
     });
     responseTranscriptWorkers = runtime.responseTranscriptWorkers;
     registerExtraction(api, config, runtime);

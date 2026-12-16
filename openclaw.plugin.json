@@ -1,7 +1,7 @@
 {
   "id": "unblock-memory",
   "name": "Unblock Memory",
-  "version": "0.31.14",
+  "version": "0.31.15",
   "description": "Indexes, retrieves, and analyzes configured workspace memory with existing QMD vectors.",
   "kind": "memory",
   "activation": {
@@ -1858,6 +1858,40 @@
         },
         "default": {
           "enabled": false
+        }
+      },
+      "qmdMaintenance": {
+        "type": "object",
+        "description": "QMD index maintenance after purges. Every connection runs secure_delete, so withdrawals and rewrites are erased (orphan rows deleted, FTS optimized, WAL truncated) without a full VACUUM; these settings only tune compaction write volume, never what is erased.",
+        "additionalProperties": false,
+        "properties": {
+          "supersededOptimizeIntervalMs": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Coalesce FTS optimize + WAL truncation after strict appends (e.g. a session's new turns), which remove no indexed text, to at most one per interval in ms. In-place rewrites, redactions and withdrawals always optimize immediately. 0 = optimize on every append. Default 600000."
+          },
+          "vacuumMinFreelistRatio": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1,
+            "description": "Run a full VACUUM when free pages reach this share of the index file (at most once per vacuumCooldownMs). 0 = never VACUUM for freelist bloat alone. Default 0.25."
+          },
+          "vacuumCooldownMs": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Minimum time between freelist-driven full VACUUMs, persisted in the index so restarts do not reset it. 0 = no cooldown. Default 86400000."
+          },
+          "incrementalVacuumPages": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Free pages each withdrawal returns to the OS on an incremental auto-vacuum index (new indexes, or any index after its next full VACUUM). 0 = all free pages. Default 256."
+          },
+          "shutdownFlushTimeoutMs": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 2147483647,
+            "description": "How long shutdown waits for a deferred FTS optimize before leaving it for the next start, in ms. 0 = wait until it finishes. Default 5000."
+          }
         }
       },
       "steward": {
