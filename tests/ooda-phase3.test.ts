@@ -19,6 +19,7 @@ import { createCommitCoalescer } from "../src/ooda-plugin.js";
 import { record } from "../src/guards.js";
 import { ResponseTranscriptSource } from "../src/response-episodes.js";
 import { resolveOodaConfig } from "../src/ooda-config.js";
+import { oodaCancelMethod } from "../src/ooda-rpc-methods.js";
 import { PeopleStore } from "../src/people-database.js";
 import { upsertSkillProposal } from "../src/skill-proposals-store.js";
 import { shiftDate } from "../src/people-learning-time.js";
@@ -481,7 +482,7 @@ test("Captain's Log previews through the CLI and RPC leave a cold store untouche
   assert.deepEqual(pluginFiles(), []);
 });
 
-test("CLI resolves OODA_CONFIG and cwd sockets, rejects wrong targets, and reports terminal failures and cancellation", async t => {
+test("CLI resolves OODA_CONFIG and cwd sockets, rejects wrong targets, and reports terminal failures and cancellation", { timeout: 60_000 }, async t => {
   const h = await oodaMemory(t, { indexFile: "broken-index", decisionModel: { ...decisions, timeoutMs: 60_000 } });
   const configDir = join(h.root, "config"), socket = join(h.root, "rpc.sock");
   mkdirSync(configDir);
@@ -491,22 +492,42 @@ test("CLI resolves OODA_CONFIG and cwd sockets, rejects wrong targets, and repor
     api: { socketPath: "${PHASE3_SOCKET}" } };
   writeFileSync(configPath, JSON.stringify(config));
   writeFileSync(join(h.root, "ooda.json"), JSON.stringify({ api: { enabled: false } }));
-  const run = (...args: string[]) => exec(process.execPath, [cliPath, "--json", ...args], { cwd: h.root,
+  const run = (...args: string[]) => exec(process.execPath, [cliPath, "--json", ...args], { cwd: h.root, signal: t.signal,
     env: { ...process.env, OODA_CONFIG: "config/author.json", PHASE3_AGENT: "bill", PHASE3_SOCKET: "../rpc.sock" } });
   let requests = 0;
+  let holdNextStatus = false;
+  let timeoutRequestId: string | undefined;
+  const timeoutCancelled = latch();
   await h.service.start();
   const server = createServer(async (req, res) => {
     requests++;
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk as Buffer);
     try {
-      const result = await h.rpc(req.url!.split("/").at(-1)!, JSON.parse(Buffer.concat(chunks).toString()).params);
+      const method = req.url!.split("/").at(-1)!;
+      const params = JSON.parse(Buffer.concat(chunks).toString()).params;
+      // Hold an RPC at the transport boundary. Warming a real extraction
+      // worker can consume the entire CLI deadline before it calls the model.
+      if (holdNextStatus && method === "steward.status") {
+        holdNextStatus = false;
+        timeoutRequestId = typeof params.requestId === "string" ? params.requestId : undefined;
+        return;
+      }
+      if (method === oodaCancelMethod && timeoutRequestId && params.requestId === timeoutRequestId) {
+        timeoutCancelled.resolve();
+        res.end(JSON.stringify({ ok: true, result: { cancelled: true } }));
+        return;
+      }
+      const result = await h.rpc(method, params);
       res.end(JSON.stringify({ ok: true, result }));
     } catch (error) { res.statusCode = 400; res.end(JSON.stringify({ ok: false, error: { message: String(error) } })); }
   });
   await new Promise<void>(done => server.listen(socket, done));
   chmodSync(socket, 0o600);
-  t.after(() => new Promise<void>(done => server.close(() => done())));
+  t.after(() => new Promise<void>(done => {
+    server.close(() => done());
+    server.closeAllConnections();
+  }));
   assert.equal(JSON.parse((await run("steward", "status", "--timeout-ms", "0")).stdout).agentId, "bill");
   assert.equal(JSON.parse((await run("--socket", "rpc.sock", "steward", "status")).stdout).agentId, "bill");
   await assert.rejects(run("--agent", "someone-else", "emotions", "purge", "--person", "unknown"), /agent mismatch.*someone-else.*bill/);
@@ -524,7 +545,11 @@ test("CLI resolves OODA_CONFIG and cwd sockets, rejects wrong targets, and repor
   await assert.rejects(run("--config", "ooda.json", "--socket", "rpc.sock", "sync", "run"), /API is disabled/);
   assert.equal(requests, before, "disabled API must not call even an explicitly named socket");
 
-  let entered = latch(), cancelled = latch();
+  holdNextStatus = true;
+  await assert.rejects(run("--timeout-ms", "1500", "steward", "status"), /timed out/i);
+  await timeoutCancelled.promise;
+
+  const entered = latch(), cancelled = latch();
   t.mock.method(globalThis, "fetch", (_url: URL | string, init: RequestInit) => new Promise<Response>((_resolve, reject) => {
     entered.resolve();
     const signal = init.signal!;
@@ -533,15 +558,9 @@ test("CLI resolves OODA_CONFIG and cwd sockets, rejects wrong targets, and repor
     else signal.addEventListener("abort", abort, { once: true });
   }));
   const since = JSON.stringify({ since: 0 });
-  const timed = assert.rejects(run("--timeout-ms", "1500", "extract", "run", "--params", since), /timed out|TimeoutError|operation was aborted/i);
-  await entered.promise;
-  await timed;
-  await cancelled.promise;
-
-  entered = latch(); cancelled = latch();
   const interrupted = run("extract", "run", "--params", since, "--timeout-ms", "0");
   const rejected = assert.rejects(interrupted, /Interrupted/);
-  await entered.promise;
+  await Promise.race([entered.promise, rejected.then(() => assert.fail("CLI interrupted before extraction reached the provider"))]);
   interrupted.child.kill("SIGINT");
   await rejected;
   await cancelled.promise;
