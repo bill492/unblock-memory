@@ -771,7 +771,12 @@ test("steward: memory-steward CLI always registers; deep_thought and the shadow 
   const shadowHooks = register({ steward: { enabled: true, peopleShadow: { enabled: true } } }).hooks;
   const quietHooks = register({ steward: { enabled: true, peopleShadow: { enabled: false }, captainsLog: { enabled: false },
     outcomeLedger: { enabled: false }, expectations: { enabled: false }, crystals: { enabled: false }, overnight: { enabled: false },
+    skills: { enabled: false }, maintenance: { enabled: false } } }).hooks;
+  const maintenanceOnlyHooks = register({ steward: { enabled: true, peopleShadow: { enabled: false }, captainsLog: { enabled: false },
+    outcomeLedger: { enabled: false }, expectations: { enabled: false }, crystals: { enabled: false }, overnight: { enabled: false },
     skills: { enabled: false } } }).hooks;
+  assert.equal(maintenanceOnlyHooks.filter(name => name === "gateway_start").length, shadowHooks.filter(name => name === "gateway_start").length,
+    "the default-on Maintenance pass alone still starts the background Steward loop");
   const crystalsOnlyHooks = register({ steward: { enabled: true, peopleShadow: { enabled: false }, captainsLog: { enabled: false },
     outcomeLedger: { enabled: false }, expectations: { enabled: false }, overnight: { enabled: false }, skills: { enabled: false } } }).hooks;
   const overnightOnlyHooks = register({ steward: { enabled: true, peopleShadow: { enabled: false }, captainsLog: { enabled: false },
