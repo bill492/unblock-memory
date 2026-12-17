@@ -95,6 +95,11 @@ test("config defaults, nested overrides and strict boundaries", () => {
       maxEvidencePerSkill: 12, maxEvidenceChars: 1200, maxSkillBodyChars: 8000, maxDescriptionChars: 0,
       allowedCorpora: ["memory", "knowledge"], allowedAudiences: ["workspace"], allowedChatTypes: ["workspace", "channel"],
       newSkillMinHits: 3, newSkillMinBrightness: 0.75, coverageMinOverlap: 0.5, timeoutMs: 0,
+      autoApplyEnabled: true, autoApplyKinds: ["description_update", "pitfall_patch", "new_skill"], autoApplyMaxPerRun: 0,
+    },
+    maintenance: {
+      enabled: true, intervalMinutes: 360, maxTasksPerRun: 0, maxContextChars: 8000, timeoutMs: 0,
+      autoAuditQuality: true, auditMaxPagesPerRun: 5,
     },
   });
   const overridden = resolveStewardConfig({

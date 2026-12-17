@@ -1,3 +1,4 @@
+import type { DatabaseSync } from "node:sqlite";
 import type { SkillCatalogEntry } from "./manager.js";
 import { scoreSkillCatalog } from "./decision-ranking.js";
 import { type SkillProposalKind, type SkillProposalUpsertResult, type SkillReplayMetrics, type SkillSource } from "./skill-proposals-store.js";
@@ -69,6 +70,12 @@ export declare const SKILLS_DEFAULTS: {
     readonly coverageMinOverlap: 0.5;
     /** Per model call (`0` = unlimited; the pass signal still aborts). */
     readonly timeoutMs: 0;
+    /** Automatically approve and apply qualified pending proposals after drafting (zero human review; rollback snapshot saved). */
+    readonly autoApplyEnabled: true;
+    /** Proposal kinds eligible for autonomous background auto-apply. */
+    readonly autoApplyKinds: readonly SkillProposalKind[];
+    /** Maximum proposals auto-applied per pass (`0` = unlimited). */
+    readonly autoApplyMaxPerRun: 0;
 };
 type ScoreParams = Parameters<typeof scoreSkillCatalog>[0];
 /** Production default: `scoreSkillCatalog`. Tests and offline tools inject a seam with the same contract. */
@@ -163,6 +170,10 @@ export type StewardSkillsPassResult = Outcome & {
     rejected: SkillProposalRejection[];
     /** Isolated failures (`<kind>:<skill>:<code>`) that did not stop the pass. */
     errors: string[];
+    /** Number of qualified proposals automatically applied in background during this pass. */
+    autoApplied?: number;
+    /** Number of stale pending proposals automatically superseded because their target file changed. */
+    autoSuperseded?: number;
     nextDueAt?: number;
     usage?: StewardUsage;
 };
@@ -214,4 +225,36 @@ export declare function replaySkillDescription(params: {
  */
 export declare function replayGateFailure(metrics: SkillReplayMetrics, gates: ReplayGates): string | undefined;
 export declare function runStewardSkillsPass(options: StewardSkillsPassOptions): Promise<StewardSkillsPassResult>;
+export type AutoApplySkillProposalsOptions = {
+    db: DatabaseSync;
+    agentId: string;
+    allowedSources: readonly SkillSource[];
+    targetDirForNewSkills?: string;
+    kinds: readonly SkillProposalKind[];
+    /** Maximum proposals applied per pass (`0` = unlimited). */
+    maxPerRun: number;
+    gates: Pick<ReplayGates, "minRecallGainPp" | "maxFalseActivationPp" | "maxCriticalRegressions" | "minPositivesEvaluated" | "minNegativesEvaluated" | "minSamplesEvaluated" | "maxReplayFailureRate">;
+    minPitfallEvidence: number;
+    lockWaitMs?: number;
+    lockStaleMs?: number;
+    nowMs?: number;
+    signal: AbortSignal;
+};
+export type AutoApplySkillProposalsResult = {
+    applied: Array<{
+        id: string;
+        kind: SkillProposalKind;
+        skillName: string;
+        targetPath: string;
+    }>;
+    superseded: string[];
+    errors: string[];
+};
+/**
+ * Autonomous background consumer for `skill_proposals`: approves and applies qualified `pending` proposals (plus
+ * resumes any previously auto-approved rows left stranded by an earlier crash) using the same confined, locked,
+ * atomic apply path as `skill-apply` (capturing a `base_content` rollback snapshot). Stale or permanently invalid
+ * drafts are automatically superseded; transient lock/abort/SQLite-busy errors revert the temporary approval.
+ */
+export declare function autoApplySkillProposals(options: AutoApplySkillProposalsOptions): Promise<AutoApplySkillProposalsResult>;
 export {};

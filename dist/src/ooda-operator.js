@@ -12,7 +12,7 @@ import { summarizeOutcomeMetrics } from "./outcome-ledger.js";
 import { EXPECTATION_STATUSES, ExpectationsStore } from "./expectations-store.js";
 import { CRYSTAL_TIERS, listCrystals, summarizeCrystals } from "./memory-crystals.js";
 import { listShortfallPostmortems, listVoltaireShifts, summarizeOvernightThinking } from "./steward-overnight.js";
-import { applyApprovedProposal, applyApprovedProposalAsync, listSkillProposals, reviewSkillProposal, SKILL_PROPOSAL_KINDS, SKILL_PROPOSAL_STATUSES, summarizeSkillProposals } from "./skill-proposals-store.js";
+import { applyApprovedProposal, applyApprovedProposalAsync, listSkillProposals, revertAppliedProposalAsync, reviewSkillProposal, SKILL_PROPOSAL_KINDS, SKILL_PROPOSAL_STATUSES, summarizeSkillProposals } from "./skill-proposals-store.js";
 import { WorkStore } from "./work-store.js";
 import { buildNodeBriefSnapshot, buildNodeTelemetrySnapshot, formatPrometheusMetrics, pushNodeSnapshot, renderFleetMorningBrief } from "./fleet-organism.js";
 import { readFleetCommonsEntries, summarizeFleetCommons } from "./fleet-commons.js";
@@ -172,6 +172,27 @@ export function createOodaOperator({ settings, runtime, agentName, steward, peop
                 store.close();
             }
         },
+        async "steward.skill-revert"(args, abortSignal) {
+            const allowedSources = skillSources(config, workspaceDir) ?? [];
+            const store = new WorkStore(dbPath);
+            try {
+                return await revertAppliedProposalAsync(store.db, {
+                    id: required(args, "id"),
+                    agentId,
+                    allowedSources,
+                    reviewedBy: textParam(args, "by"),
+                    note: textParam(args, "note"),
+                    lockWaitMs: numberParam(args, "lockWaitMs", DEFAULTS.steward.skillApply.lockWaitMs),
+                    lockStaleMs: numberParam(args, "lockStaleMs", DEFAULTS.steward.skillApply.lockStaleMs),
+                }, abortSignal);
+            }
+            finally {
+                store.close();
+            }
+        },
+        "steward.maintenance": (args, abortSignal) => args.run === true
+            ? runSteward(abortSignal, "steward_maintenance")
+            : { enabled: config.steward.maintenance.enabled, lastResult: steward.lastMaintenanceResults().get(agentId) ?? null },
         async "steward.fleet-telemetry"(args, abortSignal) {
             const snapshot = buildNodeTelemetrySnapshot(dbPath, { ...fleetIds(args), sinceHours: hours(args, "sinceHours", 24) });
             await push(args, snapshot, abortSignal);

@@ -1,0 +1,382 @@
+import { Type } from "typebox";
+import { Value } from "typebox/value";
+import { abortable } from "./abortable.js";
+import { DEFAULTS } from "./defaults.js";
+import { redactSecrets } from "./expectations-store.js";
+import { claimStewardRun, createStewardFence, mergeCompletionUsage, releaseScheduledAttempt } from "./steward-pass.js";
+// Loaded by plain-Node workers and OODA: keep this module free of `openclaw`.
+export const MAINTENANCE_KIND = "steward_maintenance";
+export const MAINTENANCE_DEFAULTS = {
+    intervalMinutes: 360,
+    /** Maximum pending maintenance tasks processed per pass (`0` = unlimited). */
+    maxTasksPerRun: 0,
+    /** Maximum document characters sent to the model per task (`0` = unlimited). */
+    maxContextChars: 8000,
+    /** Per model call timeout in ms (`0` = unlimited). */
+    timeoutMs: 0,
+    /** Run incremental `quality_audit` pages before draining `maintenance_tasks` when `qualityAudit.enabled` + decision key exist. */
+    autoAuditQuality: true,
+    /** Maximum `quality_audit` pages scanned per pass (`0` = until cursor exhausted). */
+    auditMaxPagesPerRun: 5,
+};
+const MINUTE_MS = 60_000;
+const WATERMARK = Type.Object({
+    schemaVersion: Type.Literal(1),
+    auditCursor: Type.Optional(Type.Object({
+        documentId: Type.Integer({ minimum: 0 }),
+        seq: Type.Integer({ minimum: 0 }),
+    }, { additionalProperties: false })),
+}, { additionalProperties: false });
+const AMBIGUOUS_TIME_SCHEMA = Type.Object({
+    decision: Type.Union([Type.Literal("resolve"), Type.Literal("irrelevant"), Type.Literal("defer")]),
+    note: Type.String({ minLength: 1, maxLength: 500 }),
+    scope: Type.Optional(Type.Union([Type.Literal("chunk"), Type.Literal("document")])),
+    eventTime: Type.Optional(Type.String()),
+    basis: Type.Optional(Type.Union([
+        Type.Literal("path"),
+        Type.Literal("frontmatter"),
+        Type.Literal("session"),
+        Type.Literal("agent_verified"),
+    ])),
+    evidence: Type.Optional(Type.String({ minLength: 1, maxLength: 500 })),
+}, { additionalProperties: false });
+const TRIAGE_VERDICT_SCHEMA = Type.Object({
+    decision: Type.Union([Type.Literal("resolve"), Type.Literal("irrelevant"), Type.Literal("defer")]),
+    note: Type.String({ minLength: 1, maxLength: 500 }),
+}, { additionalProperties: false });
+function clipText(text, maxChars) {
+    const clean = redactSecrets(text);
+    if (maxChars <= 0 || clean.length <= maxChars)
+        return clean;
+    return `${clean.slice(0, maxChars)}\n...[truncated ${clean.length - maxChars} chars]`;
+}
+function parseQualityDetail(detail) {
+    if (!detail)
+        return {};
+    try {
+        const parsed = JSON.parse(detail);
+        return {
+            from: typeof parsed.from === "number" && Number.isSafeInteger(parsed.from) && parsed.from >= 1 ? parsed.from : undefined,
+            to: typeof parsed.to === "number" && Number.isSafeInteger(parsed.to) && parsed.to >= 1 ? parsed.to : undefined,
+            excerpt: typeof parsed.excerpt === "string" ? parsed.excerpt : undefined,
+            triage: typeof parsed.triage === "string" ? parsed.triage : undefined,
+        };
+    }
+    catch {
+        return {};
+    }
+}
+function statusFromDecision(decision) {
+    if (decision === "resolve")
+        return "resolved";
+    if (decision === "irrelevant")
+        return "irrelevant";
+    return "deferred";
+}
+function sanitizeNote(note, fallback) {
+    const trimmed = redactSecrets(note).trim();
+    if (!trimmed)
+        return fallback;
+    return trimmed.length > 500 ? `${trimmed.slice(0, 497)}...` : trimmed;
+}
+const AMBIGUOUS_TIME_SYSTEM = `You are a background memory curator resolving an ambiguous_event_time maintenance task.
+Inspect the document path, metadata/frontmatter, and content excerpt.
+- Return decision="resolve" ONLY when there is concrete, grounded evidence of when the events described occurred (ISO 8601 eventTime, basis, and exact short evidence quote <= 500 chars).
+- Return decision="irrelevant" when the document is timeless/evergreen reference material (e.g., guidelines, playbooks, glossaries, static profiles) that has no meaningful event date.
+- Return decision="defer" ONLY if it clearly describes dated events whose date cannot be determined from the available text.
+Never invent or guess a date.`;
+const DUPLICATE_SYSTEM = `You are a background memory curator triaging an exact_duplicate maintenance task.
+You cannot edit source Markdown; you are classifying the maintenance inbox item:
+- Return decision="irrelevant" if the repeated text is intentional boilerplate, template headers, standard section structure, or benign recurring formatting.
+- Return decision="resolve" if the repetition is genuine accidental duplication worth recording in the resolution note (state briefly what repeats and where).
+- Return decision="defer" only if context is insufficient to tell.`;
+const QUALITY_REVIEW_SYSTEM = `You are a background memory curator triaging a quality_review maintenance task.
+Never assume you should edit or delete source files or session projections; your job is to classify the flagged chunk accurately:
+- Return decision="irrelevant" if the flagged excerpt is legitimate structured data (JSON/YAML/code/logs/config), intentional formatting, or a false positive.
+- Return decision="resolve" with a concise diagnostic note if it is confirmed ingestion noise, double-encoded message text, or empty scaffolding (note whether it's harmless noise vs an upstream ingestion quirk).
+- Return decision="defer" only when context is genuinely insufficient to classify.`;
+export async function runStewardMaintenancePass(options) {
+    const { agentId, workStore, manager, runner, qualityAudit, intervalMinutes = MAINTENANCE_DEFAULTS.intervalMinutes, maxTasksPerRun = MAINTENANCE_DEFAULTS.maxTasksPerRun, maxContextChars = MAINTENANCE_DEFAULTS.maxContextChars, timeoutMs = MAINTENANCE_DEFAULTS.timeoutMs, autoAuditQuality = MAINTENANCE_DEFAULTS.autoAuditQuality, auditMaxPagesPerRun = MAINTENANCE_DEFAULTS.auditMaxPagesPerRun, leaseMs = DEFAULTS.steward.leaseMs, heartbeatMs = Math.max(1, Math.floor(leaseMs / 3)), now = Date.now, } = options;
+    for (const [name, value, min] of [
+        ["intervalMinutes", intervalMinutes, 1],
+        ["maxTasksPerRun", maxTasksPerRun, 0],
+        ["maxContextChars", maxContextChars, 0],
+        ["timeoutMs", timeoutMs, 0],
+        ["auditMaxPagesPerRun", auditMaxPagesPerRun, 0],
+        ["leaseMs", leaseMs, 1],
+        ["heartbeatMs", heartbeatMs, 1],
+    ]) {
+        if (!Number.isSafeInteger(value) || value < min)
+            throw new RangeError(`${name} must be an integer >= ${min}`);
+    }
+    if (heartbeatMs > leaseMs)
+        throw new RangeError("heartbeatMs must not exceed leaseMs");
+    let auditedPages = 0;
+    let tasksExamined = 0;
+    let resolved = 0;
+    let irrelevant = 0;
+    let deferred = 0;
+    let annotationsWritten = 0;
+    let modelCalls = 0;
+    let nextDueAt;
+    let usage;
+    const errors = [];
+    const makeResult = (status, reason) => ({
+        status,
+        auditedPages,
+        tasksExamined,
+        resolved,
+        irrelevant,
+        deferred,
+        annotationsWritten,
+        modelCalls,
+        errors: [...errors],
+        ...(nextDueAt === undefined ? {} : { nextDueAt }),
+        ...(usage ? { usage } : {}),
+        ...(reason ? { reason } : {}),
+    });
+    if (options.signal?.aborted)
+        return makeResult("aborted");
+    const startedAt = now();
+    const targetDueAt = startedAt + intervalMinutes * MINUTE_MS;
+    const key = { kind: MAINTENANCE_KIND, scope: agentId, mode: "run" };
+    let claim;
+    const fence = createStewardFence(workStore, { signal: options.signal, leaseMs, heartbeatMs, now });
+    const { signal } = fence;
+    try {
+        const run = claimStewardRun(workStore, key, {
+            owner: options.owner,
+            leaseMs,
+            now: startedAt,
+            ignoreDueAt: options.ignoreDueAt,
+        });
+        if (!run.claim) {
+            nextDueAt = run.dueAt;
+            return makeResult(run.status);
+        }
+        const held = claim = run.claim;
+        fence.startHeartbeat(held);
+        const prior = held.artifactJson === null ? undefined : JSON.parse(held.artifactJson);
+        let auditCursor = prior !== undefined && Value.Check(WATERMARK, prior) ? prior.auditCursor : undefined;
+        // Phase 1: Incremental quality_audit discovery (when enabled and decision credentials exist).
+        if (autoAuditQuality && manager.auditQuality && qualityAudit?.enabled && qualityAudit.apiKey) {
+            let pagesRemaining = auditMaxPagesPerRun > 0 ? auditMaxPagesPerRun : Infinity;
+            while (pagesRemaining > 0 && !signal.aborted) {
+                try {
+                    const page = await abortable(manager.auditQuality({
+                        corpora: qualityAudit.corpora,
+                        apiKey: qualityAudit.apiKey,
+                        ...(qualityAudit.endpoint ? { endpoint: qualityAudit.endpoint } : {}),
+                        ...(qualityAudit.model ? { model: qualityAudit.model } : {}),
+                        timeoutMs: qualityAudit.timeoutMs,
+                        minNoise: qualityAudit.minNoise,
+                        ...(auditCursor ? { after: auditCursor } : {}),
+                        signal,
+                    }), signal);
+                    if (page.status !== "ok" && page.status !== "partial") {
+                        if (page.status !== "busy")
+                            errors.push(`quality_audit:${page.status}`);
+                        break;
+                    }
+                    auditedPages += 1;
+                    pagesRemaining -= 1;
+                    if (page.done) {
+                        auditCursor = undefined;
+                        break;
+                    }
+                    if (page.next)
+                        auditCursor = page.next;
+                    if (page.status === "partial" || !page.next)
+                        break;
+                }
+                catch (error) {
+                    signal.throwIfAborted();
+                    errors.push(`quality_audit:${redactSecrets(error instanceof Error ? error.message : String(error))}`);
+                    break;
+                }
+            }
+        }
+        // Phase 2: Drain pending maintenance_tasks (deterministic stale cleanup + model-backed triage/dating).
+        const tasks = await abortable(manager.listMaintenanceTasks({ status: "pending", limit: maxTasksPerRun }), signal);
+        let modelUnavailable = false;
+        for (const task of tasks) {
+            signal.throwIfAborted();
+            tasksExamined += 1;
+            if (task.indexPresence === "not_present_in_index") {
+                const status = task.type === "quality_review" ? "resolved" : "irrelevant";
+                manager.updateMaintenanceTask({
+                    id: task.id,
+                    status,
+                    note: "auto-resolved: source chunk is no longer present in the index",
+                });
+                if (status === "resolved")
+                    resolved += 1;
+                else
+                    irrelevant += 1;
+                continue;
+            }
+            const detailMeta = task.type === "quality_review" ? parseQualityDetail(task.detail) : {};
+            const virtualPath = `qmd://${task.collection}/${task.path}`;
+            const fromLine = detailMeta.from ? Math.max(1, detailMeta.from - 15) : 1;
+            const readLines = maxContextChars === 0
+                ? undefined
+                : (detailMeta.from && detailMeta.to ? Math.max(60, (detailMeta.to - detailMeta.from) + 40) : 120);
+            let readResult;
+            try {
+                readResult = await abortable(manager.readFile({
+                    relPath: virtualPath,
+                    from: fromLine,
+                    ...(readLines === undefined ? {} : { lines: readLines }),
+                    signal,
+                }), signal);
+            }
+            catch (error) {
+                signal.throwIfAborted();
+                errors.push(`read:${task.id}:${redactSecrets(error instanceof Error ? error.message : String(error))}`);
+                continue;
+            }
+            if (readResult.status === "not_found") {
+                // Never permanently close a task on a read miss: config drift, transient realpath errors, or index rebuilds can
+                // return not_found for live data. Only authoritative `indexPresence === "not_present_in_index"` auto-closes.
+                errors.push(`read_not_found:${task.id}`);
+                continue;
+            }
+            if (!runner || modelUnavailable)
+                continue;
+            const excerpt = clipText(readResult.text || detailMeta.excerpt || "", maxContextChars);
+            const taskHeader = [
+                `Task ID: ${task.id}`,
+                `Type: ${task.type}`,
+                `Corpus: ${task.corpus}`,
+                `Collection: ${task.collection}`,
+                `Path: ${task.path}`,
+                `Reason: ${task.reason}`,
+                task.detail ? `Detail: ${clipText(task.detail, maxContextChars)}` : undefined,
+                `\nDocument excerpt (${virtualPath}, starting at line ${fromLine}):\n${excerpt}`,
+            ].filter(Boolean).join("\n");
+            if (task.type === "ambiguous_event_time") {
+                const completion = await abortable(runner.complete({
+                    purpose: `${MAINTENANCE_KIND}:ambiguous_event_time`,
+                    schema: AMBIGUOUS_TIME_SCHEMA,
+                    systemPrompt: AMBIGUOUS_TIME_SYSTEM,
+                    userPrompt: taskHeader,
+                    timeoutMs,
+                    signal,
+                }), signal);
+                usage = mergeCompletionUsage(usage, completion.usage);
+                modelCalls += 1;
+                if (!completion.ok) {
+                    signal.throwIfAborted();
+                    errors.push(`ambiguous_event_time:${task.id}:${completion.code}`);
+                    if (completion.code === "missing_credentials" || completion.code === "auth_denied")
+                        modelUnavailable = true;
+                    continue;
+                }
+                const v = completion.data;
+                const note = sanitizeNote(v.note, "auto-triaged by Steward maintenance consumer");
+                if (v.decision === "resolve") {
+                    const validTime = typeof v.eventTime === "string" && Number.isFinite(Date.parse(v.eventTime));
+                    const evidence = v.evidence ? sanitizeNote(v.evidence, "") : "";
+                    const scope = v.scope ?? (task.contentFingerprint ? "chunk" : "document");
+                    const canAnnotate = validTime && evidence.length > 0 && (scope === "document" || Boolean(task.contentFingerprint));
+                    if (canAnnotate) {
+                        manager.updateMaintenanceTask({
+                            id: task.id,
+                            status: "resolved",
+                            note,
+                            annotation: {
+                                scope,
+                                eventTime: v.eventTime,
+                                basis: v.basis ?? "agent_verified",
+                                evidence,
+                            },
+                        });
+                        resolved += 1;
+                        annotationsWritten += 1;
+                    }
+                    else {
+                        manager.updateMaintenanceTask({
+                            id: task.id,
+                            status: "deferred",
+                            note: sanitizeNote(`${note} (deferred: model did not provide a valid ISO timestamp + evidence)`, "deferred: invalid timestamp"),
+                        });
+                        deferred += 1;
+                    }
+                }
+                else {
+                    const nextStatus = statusFromDecision(v.decision);
+                    manager.updateMaintenanceTask({ id: task.id, status: nextStatus, note });
+                    if (nextStatus === "irrelevant")
+                        irrelevant += 1;
+                    else
+                        deferred += 1;
+                }
+                continue;
+            }
+            // exact_duplicate or quality_review
+            const completion = await abortable(runner.complete({
+                purpose: `${MAINTENANCE_KIND}:${task.type}`,
+                schema: TRIAGE_VERDICT_SCHEMA,
+                systemPrompt: task.type === "exact_duplicate" ? DUPLICATE_SYSTEM : QUALITY_REVIEW_SYSTEM,
+                userPrompt: taskHeader,
+                timeoutMs,
+                signal,
+            }), signal);
+            usage = mergeCompletionUsage(usage, completion.usage);
+            modelCalls += 1;
+            if (!completion.ok) {
+                signal.throwIfAborted();
+                errors.push(`${task.type}:${task.id}:${completion.code}`);
+                if (completion.code === "missing_credentials" || completion.code === "auth_denied")
+                    modelUnavailable = true;
+                continue;
+            }
+            const nextStatus = statusFromDecision(completion.data.decision);
+            const note = sanitizeNote(completion.data.note, "auto-triaged by Steward maintenance consumer");
+            manager.updateMaintenanceTask({ id: task.id, status: nextStatus, note });
+            if (nextStatus === "resolved")
+                resolved += 1;
+            else if (nextStatus === "irrelevant")
+                irrelevant += 1;
+            else
+                deferred += 1;
+        }
+        signal.throwIfAborted();
+        const committedAt = now();
+        const watermark = {
+            schemaVersion: 1,
+            ...(auditCursor ? { auditCursor } : {}),
+        };
+        workStore.commitWithDomain(held, {
+            nextDueAt: targetDueAt,
+            keepArtifact: Boolean(auditCursor),
+            usageJson: usage && JSON.stringify(usage),
+            now: committedAt,
+        }, () => {
+            if (auditCursor) {
+                workStore.stageArtifact(held, { stage: "cursor", artifactJson: JSON.stringify(watermark), now: committedAt });
+            }
+        });
+        nextDueAt = targetDueAt;
+        return makeResult("ok");
+    }
+    catch (error) {
+        if (fence.lost(error))
+            return makeResult("failed", "fence_lost");
+        if (options.signal?.aborted)
+            return release("aborted", "aborted");
+        return release("failed", redactSecrets(error instanceof Error ? error.message : String(error)));
+    }
+    finally {
+        fence.stopHeartbeat();
+    }
+    function release(status, reason) {
+        if (claim) {
+            const retryAt = releaseScheduledAttempt(workStore, claim, { status, reason, targetDueAt, usage, now });
+            if (retryAt === undefined)
+                return makeResult("failed", "fence_lost");
+            nextDueAt = retryAt;
+        }
+        return makeResult(status, status === "aborted" ? undefined : reason);
+    }
+}

@@ -52,6 +52,8 @@ export type SkillProposal = {
     reviewNote: string | null;
     appliedAtMs: number | null;
     appliedPath: string | null;
+    /** Exact pre-apply file bytes captured when an edit/patch lands (`null` for `new_skill` or unapplied rows). */
+    baseContent: string | null;
 };
 export type SkillProposalInput = {
     agentId: string;
@@ -106,7 +108,7 @@ export declare class SkillProposalError extends Error {
     constructor(code: SkillProposalErrorCode, message: string);
 }
 export declare const sha256: (text: string | Buffer) => string;
-/** Create the table and register `memory_schema('skill_proposals', 1)`. Idempotent; refuses unknown future versions. */
+/** Create or upgrade the table and register `memory_schema('skill_proposals', 1)`. Additive nullable columns stay rollback-safe. */
 export declare function ensureSkillProposalsSchema(db: DatabaseSync): void;
 /**
  * Insert a `pending` proposal, deduplicated by `(agent_id, kind, skill_name, proposal_hash)` (open twins must also share
@@ -134,8 +136,23 @@ export declare function markSkillProposalApplied(db: DatabaseSync, input: {
     id: string;
     agentId: string;
     appliedPath: string;
+    baseContent?: string | null;
     nowMs?: number;
 }): SkillProposal;
+/** Mark a stale `pending` or `approved` proposal `superseded` (e.g. target drifted before auto-apply). */
+export declare function supersedeSkillProposal(db: DatabaseSync, input: {
+    id: string;
+    agentId: string;
+    note?: string;
+    nowMs?: number;
+}): SkillProposal;
+/** Revert an auto-approved row back to `pending` when a transient lock/abort interrupts apply before writing. */
+export declare function requeueAutoApprovedProposal(db: DatabaseSync, input: {
+    id: string;
+    agentId: string;
+    reviewedBy: string;
+    nowMs?: number;
+}): boolean;
 export type ApplySkillProposalResult = {
     status: "applied" | "preview";
     proposal: SkillProposal;
@@ -187,6 +204,26 @@ type ApplyInput = {
 };
 export declare function applyApprovedProposal(db: DatabaseSync, input: ApplyInput): ApplySkillProposalResult;
 export declare function applyApprovedProposalAsync(db: DatabaseSync, input: ApplyInput, signal: AbortSignal): Promise<ApplySkillProposalResult>;
+export type RevertSkillProposalResult = {
+    status: "reverted";
+    proposal: SkillProposal;
+    targetPath: string;
+    action: "restored" | "deleted";
+};
+type RevertInput = {
+    id: string;
+    agentId: string;
+    allowedSources: readonly SkillSource[];
+    reviewedBy?: string;
+    note?: string;
+    nowMs?: number;
+    lockWaitMs?: number;
+    lockStaleMs?: number;
+};
+/** Revert an `applied` proposal back to its saved `base_content` snapshot (or delete a `new_skill` file). */
+export declare function revertAppliedProposal(db: DatabaseSync, input: RevertInput): RevertSkillProposalResult;
+/** Async, abortable variant of {@link revertAppliedProposal}. */
+export declare function revertAppliedProposalAsync(db: DatabaseSync, input: RevertInput, signal: AbortSignal): Promise<RevertSkillProposalResult>;
 /** Newest first. Missing table → `[]`; never creates anything. */
 export declare function listSkillProposals(db: DatabaseSync, filter: SkillProposalFilter): SkillProposal[];
 export declare function getSkillProposal(db: DatabaseSync, id: string, agentId: string): SkillProposal | undefined;

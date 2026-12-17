@@ -12,9 +12,10 @@ import { redactSecrets, redactStructured, WORKSPACE_AUDIENCE } from "./expectati
 import { tableExists } from "./memory-database.js";
 import { chatTypeFromSessionKey } from "./session-chat-type.js";
 import {
-  appendSkillPitfalls, ensureSkillProposalsSchema, isAdmittedSkillPath, replaceSkillDescription, sha256, SKILL_FILE_NAME,
-  upsertSkillProposal, type SkillProposalInput, type SkillProposalKind, type SkillProposalUpsertResult, type SkillReplayMetrics,
-  type SkillSource,
+  appendSkillPitfalls, applyApprovedProposalAsync, ensureSkillProposalsSchema, isAdmittedSkillPath, listSkillProposals,
+  replaceSkillDescription, requeueAutoApprovedProposal, reviewSkillProposal, sha256, SKILL_FILE_NAME, SkillProposalError,
+  supersedeSkillProposal, upsertSkillProposal, type SkillProposal, type SkillProposalInput, type SkillProposalKind,
+  type SkillProposalUpsertResult, type SkillReplayMetrics, type SkillSource,
 } from "./skill-proposals-store.js";
 import { claimStewardRun, createStewardFence, mergeCompletionUsage, releaseScheduledAttempt } from "./steward-pass.js";
 import type { StewardCompleteResult, StewardRunner, StewardUsage } from "./steward-runner.js";
@@ -89,6 +90,12 @@ export const SKILLS_DEFAULTS = {
   coverageMinOverlap: 0.5,
   /** Per model call (`0` = unlimited; the pass signal still aborts). */
   timeoutMs: 0,
+  /** Automatically approve and apply qualified pending proposals after drafting (zero human review; rollback snapshot saved). */
+  autoApplyEnabled: true,
+  /** Proposal kinds eligible for autonomous background auto-apply. */
+  autoApplyKinds: ["description_update", "pitfall_patch", "new_skill"] as readonly SkillProposalKind[],
+  /** Maximum proposals auto-applied per pass (`0` = unlimited). */
+  autoApplyMaxPerRun: 0,
 } as const;
 
 type ScoreParams = Parameters<typeof scoreSkillCatalog>[0];
@@ -165,6 +172,10 @@ export type StewardSkillsPassResult = Outcome & {
   rejected: SkillProposalRejection[];
   /** Isolated failures (`<kind>:<skill>:<code>`) that did not stop the pass. */
   errors: string[];
+  /** Number of qualified proposals automatically applied in background during this pass. */
+  autoApplied?: number;
+  /** Number of stale pending proposals automatically superseded because their target file changed. */
+  autoSuperseded?: number;
   nextDueAt?: number;
   usage?: StewardUsage;
 };
@@ -1030,4 +1041,161 @@ function carriedForward(previous: Watermark["attempted"], skills: readonly Skill
     const separator = subject.indexOf(":");
     return subject.slice(0, separator) === "new_skill" || paths.has(subject.slice(separator + 1));
   }));
+}
+
+/* ───────────────────────────── Autonomous auto-apply ───────────────────────────── */
+
+const AUTO_APPLY_REVIEWER = "steward:auto-apply";
+
+export type AutoApplySkillProposalsOptions = {
+  db: DatabaseSync;
+  agentId: string;
+  allowedSources: readonly SkillSource[];
+  targetDirForNewSkills?: string;
+  kinds: readonly SkillProposalKind[];
+  /** Maximum proposals applied per pass (`0` = unlimited). */
+  maxPerRun: number;
+  gates: Pick<ReplayGates, "minRecallGainPp" | "maxFalseActivationPp" | "maxCriticalRegressions" | "minPositivesEvaluated" | "minNegativesEvaluated" | "minSamplesEvaluated" | "maxReplayFailureRate">;
+  minPitfallEvidence: number;
+  lockWaitMs?: number;
+  lockStaleMs?: number;
+  nowMs?: number;
+  signal: AbortSignal;
+};
+
+export type AutoApplySkillProposalsResult = {
+  applied: Array<{ id: string; kind: SkillProposalKind; skillName: string; targetPath: string }>;
+  superseded: string[];
+  errors: string[];
+};
+
+function proposalQualityScore(proposal: SkillProposal): number {
+  const m = proposal.replayMetrics;
+  if (!m || !Number.isFinite(m.recallGainPp) || !Number.isFinite(m.falseActivationDeltaPp)) return 0;
+  return m.recallGainPp - m.falseActivationDeltaPp - 100 * (m.criticalRegressions || 0);
+}
+
+function evidenceItemCount(evidence: Record<string, unknown>, keys: readonly string[]): number {
+  let best = 0;
+  for (const key of keys) {
+    const val = evidence[key];
+    if (Array.isArray(val) && val.length > best) best = val.length;
+  }
+  return best;
+}
+
+function isAutoApplyEligible(
+  proposal: SkillProposal,
+  options: Pick<AutoApplySkillProposalsOptions, "gates" | "minPitfallEvidence" | "targetDirForNewSkills">,
+): boolean {
+  switch (proposal.kind) {
+    case "description_update":
+      return proposal.replayMetrics !== null && replayGateFailure(proposal.replayMetrics, options.gates) === undefined;
+    case "pitfall_patch": {
+      const hurtCount = typeof proposal.evidence.hurtCount === "number" && Number.isFinite(proposal.evidence.hurtCount)
+        ? proposal.evidence.hurtCount : 0;
+      const postmortemCount = typeof proposal.evidence.postmortemCount === "number" && Number.isFinite(proposal.evidence.postmortemCount)
+        ? proposal.evidence.postmortemCount : 0;
+      const cited = evidenceItemCount(proposal.evidence, ["evidenceIds", "citedIds", "outcomes", "postmortems"]);
+      return Math.max(hurtCount + postmortemCount, cited) >= options.minPitfallEvidence;
+    }
+    case "new_skill": {
+      const hasCrystalId = typeof proposal.evidence.crystalId === "string" && proposal.evidence.crystalId.trim().length > 0;
+      const hasEvidenceList = evidenceItemCount(proposal.evidence, ["crystals", "evidenceIds", "sources"]) >= 1;
+      return Boolean(options.targetDirForNewSkills?.trim()) && (hasCrystalId || hasEvidenceList);
+    }
+  }
+}
+
+const PERMANENT_APPLY_ERRORS = new Set(["conflict", "target_exists", "invalid_input", "path_outside_root"]);
+
+/**
+ * Autonomous background consumer for `skill_proposals`: approves and applies qualified `pending` proposals (plus
+ * resumes any previously auto-approved rows left stranded by an earlier crash) using the same confined, locked,
+ * atomic apply path as `skill-apply` (capturing a `base_content` rollback snapshot). Stale or permanently invalid
+ * drafts are automatically superseded; transient lock/abort/SQLite-busy errors revert the temporary approval.
+ */
+export async function autoApplySkillProposals(options: AutoApplySkillProposalsOptions): Promise<AutoApplySkillProposalsResult> {
+  const applied: AutoApplySkillProposalsResult["applied"] = [];
+  const superseded: string[] = [];
+  const errors: string[] = [];
+  if (options.signal.aborted || !options.kinds.length || !options.allowedSources.length) {
+    return { applied, superseded, errors };
+  }
+  const targetDir = options.targetDirForNewSkills ?? options.allowedSources[0]?.root;
+  const stranded = listSkillProposals(options.db, { agentId: options.agentId, status: "approved", kind: options.kinds })
+    .filter(proposal => proposal.reviewedBy === AUTO_APPLY_REVIEWER);
+  const pending = listSkillProposals(options.db, { agentId: options.agentId, status: "pending", kind: options.kinds })
+    .filter(proposal => isAutoApplyEligible(proposal, { ...options, targetDirForNewSkills: targetDir }));
+  const candidates = [...stranded, ...pending]
+    .sort((a, b) => Number(b.status === "approved") - Number(a.status === "approved")
+      || proposalQualityScore(b) - proposalQualityScore(a)
+      || b.createdAtMs - a.createdAtMs);
+
+  const limit = options.maxPerRun > 0 ? options.maxPerRun : Infinity;
+  const touchedPaths = new Set<string>();
+
+  for (const proposal of candidates) {
+    if (options.signal.aborted || applied.length >= limit) break;
+    const pathKey = `${proposal.kind === "new_skill" ? "new:" : ""}${proposal.skillPath}`;
+    if (touchedPaths.has(pathKey)) continue;
+    let approvedByUs = proposal.status === "approved";
+    try {
+      if (proposal.status === "pending") {
+        reviewSkillProposal(options.db, {
+          id: proposal.id,
+          agentId: options.agentId,
+          decision: "approved",
+          reviewedBy: AUTO_APPLY_REVIEWER,
+          note: "auto-approved by Steward skills consumer",
+          ...(options.nowMs === undefined ? {} : { nowMs: options.nowMs }),
+        });
+        approvedByUs = true;
+      }
+      const outcome = await applyApprovedProposalAsync(options.db, {
+        id: proposal.id,
+        agentId: options.agentId,
+        allowedSources: options.allowedSources,
+        ...(targetDir ? { targetDirForNewSkills: targetDir } : {}),
+        ...(options.lockWaitMs === undefined ? {} : { lockWaitMs: options.lockWaitMs }),
+        ...(options.lockStaleMs === undefined ? {} : { lockStaleMs: options.lockStaleMs }),
+        ...(options.nowMs === undefined ? {} : { nowMs: options.nowMs }),
+      }, options.signal);
+      if (outcome.status === "applied") {
+        applied.push({ id: proposal.id, kind: proposal.kind, skillName: proposal.skillName, targetPath: outcome.targetPath });
+        touchedPaths.add(pathKey);
+      }
+    } catch (error) {
+      if (error instanceof SkillProposalError && PERMANENT_APPLY_ERRORS.has(error.code)) {
+        try {
+          supersedeSkillProposal(options.db, {
+            id: proposal.id,
+            agentId: options.agentId,
+            note: `auto-superseded (${error.code}): ${error.message}`,
+            ...(options.nowMs === undefined ? {} : { nowMs: options.nowMs }),
+          });
+          superseded.push(proposal.id);
+        } catch (supErr) {
+          errors.push(`auto_apply:${proposal.skillName}:${supErr instanceof Error ? supErr.message : String(supErr)}`);
+        }
+        continue;
+      }
+      if (approvedByUs) {
+        try {
+          requeueAutoApprovedProposal(options.db, {
+            id: proposal.id,
+            agentId: options.agentId,
+            reviewedBy: AUTO_APPLY_REVIEWER,
+            ...(options.nowMs === undefined ? {} : { nowMs: options.nowMs }),
+          });
+        } catch (reqErr) {
+          errors.push(`auto_apply_requeue:${proposal.skillName}:${reqErr instanceof Error ? reqErr.message : String(reqErr)}`);
+        }
+      }
+      if (options.signal.aborted) break;
+      const code = error instanceof SkillProposalError ? error.code : (error instanceof Error ? error.message : String(error));
+      errors.push(`auto_apply:${proposal.skillName}:${code}`);
+    }
+  }
+  return { applied, superseded, errors };
 }

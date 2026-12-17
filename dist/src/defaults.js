@@ -67,6 +67,7 @@ const unlimited = new Set([
     "insideOut.defaultMaxInteractions", "insideOut.gradeConcurrency",
     "people.defaultWhispererMaxChars", "people.defaultTodosMaxOpen", "people.dossierMaxBytes", "people.slackMaxEntriesPerRun",
     "people.slackAutoSyncIntervalMinutes", "people.slackAutoSyncMaxEntriesPerRun",
+    "people.todosIncompleteIdentityExpireMinutes", "people.todosSoftDeleteReviewExpireMinutes",
     "recallLedger.defaultRetentionDays", "recallLedger.maxQueueSize", "recallLedger.maxBusyRetries",
     // `0` = unlimited preview / never-expiring turn context / unlimited turn contexts (lazy cleanup, not a timer).
     "recallLedger.defaultFallbackPreviewMaxChars", "recallLedger.defaultTurnContextTtlMs", "recallLedger.defaultMaxTurnContexts",

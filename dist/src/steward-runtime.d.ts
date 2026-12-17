@@ -15,6 +15,7 @@ import { type CaptainsLogDecide, type OnExpectationsResolved, type ExpectationsP
 import { type PeopleInventoryContext, type PeopleShadowPassResult } from "./steward-people-shadow.js";
 import { type OvernightThinkingPassResult } from "./steward-overnight.js";
 import type { StewardRunner } from "./steward-runner.js";
+import { type MaintenanceMemoryManager, type StewardMaintenancePassResult } from "./steward-maintenance.js";
 import { type StewardSkillsPassResult } from "./steward-skills.js";
 import { WorkStore } from "./work-store.js";
 import type { TranscriptSourceDescriptor } from "./transcript-source.js";
@@ -36,6 +37,10 @@ type StewardMemoryManager = {
     corpusForCollection(collection: string): string | undefined;
     /** `memory-steward fleet-commons --sync`: pull the Fleet Commons feed into this agent's cache and projected collection. */
     syncFleetCommons?(signal?: AbortSignal): Promise<FleetCommonsSyncResult>;
+    listMaintenanceTasks?: MaintenanceMemoryManager["listMaintenanceTasks"];
+    updateMaintenanceTask?: MaintenanceMemoryManager["updateMaintenanceTask"];
+    readFile?: MaintenanceMemoryManager["readFile"];
+    auditQuality?: MaintenanceMemoryManager["auditQuality"];
 };
 /** Memory access for the Crystals and Overnight passes; supplied by the plugin once its QMD runtime exists. */
 export type StewardMemoryAccess = {
@@ -114,6 +119,7 @@ export declare function createStewardRuntime(api: Pick<OpenClawPluginApi, "confi
     lastCrystalsResults: () => Map<string, CrystalsPassResult>;
     lastOvernightResults: () => Map<string, OvernightThinkingPassResult>;
     lastSkillsResults: () => Map<string, StewardSkillsPassResult>;
+    lastMaintenanceResults: () => Map<string, StewardMaintenancePassResult>;
     enabled: boolean;
 };
 export declare function registerStewardCli(api: OpenClawPluginApi, options: StewardRuntimeOptions & Paths, dbPathForAgent: (agentId: string) => string, openWorkStore: (dbPath: string) => WorkStore, transcriptDbForAgent: (cfg: OpenClawConfig, agentId: string) => string, workspaceDirForAgent: (cfg: OpenClawConfig, agentId: string) => string): void;

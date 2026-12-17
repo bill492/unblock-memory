@@ -372,11 +372,17 @@ function identity(row: IdentityRow): PersonIdentity {
 }
 
 function todo(row: TodoRow): PeopleTodo {
+  let context: unknown = {};
+  try {
+    context = JSON.parse(row.context_json) as unknown;
+  } catch {
+    context = {};
+  }
   return {
     id: row.id,
     deduplicationKey: row.deduplication_key,
     kind: row.kind,
-    context: JSON.parse(row.context_json) as unknown,
+    context,
     status: row.status,
     occurrenceCount: row.occurrence_count,
     firstSeenAt: row.first_seen_at,
@@ -1306,7 +1312,8 @@ export class PeopleStore {
   }
 
   listTodos(limit = 100, offset = 0): PeopleTodo[] {
-    const bounded = Math.max(1, Math.min(100, Math.floor(limit)));
+    const requested = Math.floor(limit);
+    const bounded = Number.isFinite(requested) && requested > 0 ? requested : requested === 0 ? -1 : 1;
     return this.#db
       .prepare(`
       SELECT * FROM people_todos
@@ -1314,7 +1321,7 @@ export class PeopleStore {
       ORDER BY first_seen_at, id
       LIMIT ? OFFSET ?
     `)
-      .all(bounded, offset)
+      .all(bounded, Math.max(0, Math.floor(offset)) || 0)
       .map((row) => todo(row as TodoRow));
   }
 

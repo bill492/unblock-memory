@@ -247,13 +247,13 @@ test("keeps PeopleSQL off by default and validates its bounded controls", () => 
       people: {
         enabled: true,
         whisperer: { enabled: true, maxChars: 800 },
-        todos: { maxOpen: 20 },
+        todos: { maxOpen: 20, autoResolve: true, incompleteIdentityExpireMinutes: 10080, softDeleteReviewExpireMinutes: 10080 },
       },
     }).people,
     {
       enabled: true,
       whisperer: { enabled: true, maxChars: 800, siblingChatTypes: ["direct"] },
-      todos: { maxOpen: 20 },
+      todos: { maxOpen: 20, autoResolve: true, incompleteIdentityExpireMinutes: 10080, softDeleteReviewExpireMinutes: 10080 },
       learning: { ...DEFAULT_PEOPLE_CONFIG.learning, enabled: true },
       slackDirectory: { maxEntriesPerRun: 200, autoSyncIntervalMinutes: 1440, autoSyncMaxEntriesPerRun: 0 },
     },
@@ -964,7 +964,7 @@ test("steward.skills is on by default (review-only), mirrors SKILLS_DEFAULTS, an
   assert.equal(host.ok, true);
   const skills = resolveConfig(host.value).steward.skills;
   assert.deepEqual(skills, { enabled: true, ...SKILLS_DEFAULTS, allowedCorpora: ["memory", "knowledge"], allowedAudiences: ["workspace"],
-    allowedChatTypes: ["workspace", "channel"] });
+    allowedChatTypes: ["workspace", "channel"], autoApplyKinds: ["description_update", "pitfall_patch", "new_skill"] });
   const tuned = { steward: { skills: {
     enabled: false, intervalMinutes: 60, lookbackDays: 0, enableDescriptionOptimizer: false, enablePitfallPatches: false,
     enableNewSkills: false, minSamplesPerSkill: 0, minRecallGainPp: -5, maxFalseActivationPp: 0, maxCriticalRegressions: 2,
@@ -972,11 +972,17 @@ test("steward.skills is on by default (review-only), mirrors SKILLS_DEFAULTS, an
     replayTimeoutMs: 5000, replayMinUsefulness: 0.5, minPitfallEvidence: 1, maxEvidencePerSkill: 0, maxEvidenceChars: 0,
     maxSkillBodyChars: 0, maxDescriptionChars: 300, allowedCorpora: ["memory", "sessions", "extracted"], allowedAudiences: ["*"],
     allowedChatTypes: ["workspace", "channel", "group", "direct", "unknown"], newSkillMinHits: 0, newSkillMinBrightness: 0,
-    coverageMinOverlap: 1, timeoutMs: 1,
+    coverageMinOverlap: 1, timeoutMs: 1, autoApplyEnabled: false, autoApplyKinds: ["description_update"], autoApplyMaxPerRun: 0,
   } } };
   const hosted = validate(tuned);
   assert.equal(hosted.ok, true, JSON.stringify(hosted.errors));
   assert.deepEqual(resolveConfig(hosted.value).steward.skills, tuned.steward.skills, "explicit 0 = unlimited values are preserved");
+  const maintenanceTuned = { steward: { maintenance: {
+    enabled: false, intervalMinutes: 30, maxTasksPerRun: 0, maxContextChars: 0, timeoutMs: 0, autoAuditQuality: false, auditMaxPagesPerRun: 0,
+  } } };
+  const maintenanceHosted = validate(maintenanceTuned);
+  assert.equal(maintenanceHosted.ok, true, JSON.stringify(maintenanceHosted.errors));
+  assert.deepEqual(resolveConfig(maintenanceHosted.value).steward.maintenance, maintenanceTuned.steward.maintenance);
   for (const invalid of [
     { extra: true }, { enabled: "true" }, { intervalMinutes: 0 }, { lookbackDays: -1 }, { enableNewSkills: 1 },
     { minRecallGainPp: 101 }, { maxFalseActivationPp: -101 }, { maxDescriptionsPerRun: 1.5 }, { replayConcurrency: -1 },

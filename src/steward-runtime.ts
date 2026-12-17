@@ -20,10 +20,11 @@ import { hasMemoryTable, openMemoryPreview, tableExists } from "./memory-databas
 import { OUTCOME_LEDGER_KIND, runOutcomeLedgerPass, summarizeOutcomeMetrics, type OutcomeLedgerPassResult } from "./outcome-ledger.js";
 import { PeopleStore, peopleStoreOptions } from "./people-database.js";
 import { syncStaleSlackDirectories, type SlackAutoSyncAttempt, type SlackDirectoryReader } from "./people-directory.js";
+import { reconcilePeopleTodos } from "./people-todos-consumer.js";
 import { responseCohort } from "./response-audit.js";
 import { resolveTimezone } from "./session-projector.js";
 import {
-  applyApprovedProposal, listSkillProposals, reviewSkillProposal, SKILL_PROPOSAL_KINDS, SKILL_PROPOSAL_STATUSES, SkillProposalError,
+  applyApprovedProposal, listSkillProposals, revertAppliedProposal, reviewSkillProposal, SKILL_PROPOSAL_KINDS, SKILL_PROPOSAL_STATUSES, SkillProposalError,
   summarizeSkillProposals, type SkillSource,
 } from "./skill-proposals-store.js";
 import { resolveSources } from "./sources.js";
@@ -51,7 +52,10 @@ import type { StewardRunner } from "./steward-runner.js";
 import { createStewardFence } from "./steward-pass.js";
 import { drainTranscriptWorkers } from "./steward-transcript.js";
 import {
-  runStewardSkillsPass, SKILLS_WORK_KIND, type SkillReplayDecision, type StewardSkillsPassOptions, type StewardSkillsPassResult,
+  MAINTENANCE_KIND, runStewardMaintenancePass, type MaintenanceMemoryManager, type StewardMaintenancePassResult,
+} from "./steward-maintenance.js";
+import {
+  autoApplySkillProposals, runStewardSkillsPass, SKILLS_WORK_KIND, type SkillReplayDecision, type StewardSkillsPassOptions, type StewardSkillsPassResult,
 } from "./steward-skills.js";
 import { WorkFenceLostError, WorkStore } from "./work-store.js";
 import { afterStartupJitter } from "./startup-jitter.js";
@@ -100,6 +104,10 @@ type StewardMemoryManager = {
   corpusForCollection(collection: string): string | undefined;
   /** `memory-steward fleet-commons --sync`: pull the Fleet Commons feed into this agent's cache and projected collection. */
   syncFleetCommons?(signal?: AbortSignal): Promise<FleetCommonsSyncResult>;
+  listMaintenanceTasks?: MaintenanceMemoryManager["listMaintenanceTasks"];
+  updateMaintenanceTask?: MaintenanceMemoryManager["updateMaintenanceTask"];
+  readFile?: MaintenanceMemoryManager["readFile"];
+  auditQuality?: MaintenanceMemoryManager["auditQuality"];
 };
 
 /** Memory access for the Crystals and Overnight passes; supplied by the plugin once its QMD runtime exists. */
@@ -412,6 +420,16 @@ function overnightPassOptions(
   };
 }
 
+/** A not-due Maintenance tick, reported without opening the QMD manager. */
+function maintenanceNotDue(store: WorkStore, agentId: string): StewardMaintenancePassResult {
+  const item = store.get(MAINTENANCE_KIND, agentId);
+  return {
+    status: item?.status === "running" ? "already_running" : "not_due",
+    auditedPages: 0, tasksExamined: 0, resolved: 0, irrelevant: 0, deferred: 0, annotationsWritten: 0, modelCalls: 0, errors: [],
+    ...(item ? { nextDueAt: item.dueAt } : {}),
+  };
+}
+
 /** A not-due Skills tick, reported without ever listing the agent's skill catalog. */
 function skillsNotDue(store: WorkStore, agentId: string): StewardSkillsPassResult {
   const item = store.get(SKILLS_WORK_KIND, agentId);
@@ -440,7 +458,7 @@ function skillsPassOptions(
   decision: SkillReplayDecision | undefined,
   allowedSkillSources: readonly SkillSource[] | undefined,
 ): StewardSkillsPassOptions {
-  const { enabled: _enabled, ...tuning } = config;
+  const { enabled: _enabled, autoApplyEnabled: _aae, autoApplyKinds: _aak, autoApplyMaxPerRun: _aam, ...tuning } = config;
   return { ...base, ...tuning, runner, catalog, ...(decision ? { decision } : {}), ...(allowedSkillSources ? { allowedSkillSources } : {}) };
 }
 
@@ -481,12 +499,14 @@ export function createStewardRuntime(api: Pick<OpenClawPluginApi, "config" | "on
   const lastCrystalsResults = new Map<string, CrystalsPassResult>();
   const lastOvernightResults = new Map<string, OvernightThinkingPassResult>();
   const lastSkillsResults = new Map<string, StewardSkillsPassResult>();
+  const lastMaintenanceResults = new Map<string, StewardMaintenancePassResult>();
   const slackAutoSyncAttempts = new Map<string, SlackAutoSyncAttempt>();
   const outcomeLedger = options.config.outcomeLedger;
   const expectations = options.config.expectations;
   const crystals = options.config.crystals;
   const overnight = options.config.overnight;
   const skills = options.config.skills;
+  const maintenance = options.config.maintenance;
   // Never draft proposals that no `skill-apply` could ever land: without a skills corpus there is no allowed root.
   const skillsCorpusReady = skillsCorpusConfigured(options.pluginConfig);
   // Same cohort Response Audit writes, so outcomes never mix verdicts from another judge configuration.
@@ -504,6 +524,7 @@ export function createStewardRuntime(api: Pick<OpenClawPluginApi, "config" | "on
     { name: CRYSTALS_KIND, enabled: crystals.enabled, interval: crystals.intervalMinutes, durable: true },
     { name: OVERNIGHT_KIND, enabled: overnight.enabled, interval: overnight.intervalMinutes, durable: true },
     { name: SKILLS_WORK_KIND, enabled: skills.enabled && skillsCorpusReady, interval: skills.intervalMinutes, durable: true },
+    { name: MAINTENANCE_KIND, enabled: maintenance.enabled, interval: maintenance.intervalMinutes, durable: true },
   ] as const;
 
   const captureLog = async (agentId: string, runner: Pick<StewardRunner, "complete">, signal: AbortSignal, manual: boolean,
@@ -539,7 +560,6 @@ export function createStewardRuntime(api: Pick<OpenClawPluginApi, "config" | "on
           expectations, { ...common, timezone, syntheticInput, transcriptSource, onResolved: options.onExpectationsResolved }, runner, () => transcriptDbForAgent(api.config, agentId),
         )));
       case PEOPLE_SHADOW_KIND: {
-        if (!runner) break;
         const peopleCfg = options.pluginConfig?.people;
         if (peopleCfg?.enabled && options.slackDirectory) {
           const reader = options.slackDirectory(api.config, agentId);
@@ -563,6 +583,22 @@ export function createStewardRuntime(api: Pick<OpenClawPluginApi, "config" | "on
             signal.throwIfAborted();
           }
         }
+        if (peopleCfg?.enabled && peopleCfg.todos.autoResolve) {
+          try {
+            reconcilePeopleTodos({
+              db: store.db,
+              openPeopleStore: () => new PeopleStore(dbPath, peopleStoreOptions(peopleCfg)),
+              incompleteIdentityExpireMinutes: peopleCfg.todos.incompleteIdentityExpireMinutes,
+              softDeleteReviewExpireMinutes: peopleCfg.todos.softDeleteReviewExpireMinutes,
+              maxOpenTodos: peopleCfg.todos.maxOpen,
+              signal,
+            });
+          } catch (error) {
+            if (!signal.aborted) api.logger.warn(`unblock-memory people_todos auto-resolve (${agentId}): ${error instanceof Error ? error.message : String(error)}`);
+          }
+          signal.throwIfAborted();
+        }
+        if (!runner) break;
         return save(lastResults, await runPeopleShadowPass({
           ...common, dbPath, runner, mode: options.config.peopleShadow.mode,
           inventoryContext: options.peopleInventory?.(api.config, agentId),
@@ -620,7 +656,71 @@ export function createStewardRuntime(api: Pick<OpenClawPluginApi, "config" | "on
         const catalog = await memory.skillCatalog({ cfg: api.config, agentId });
         const decision = await skillReplayDecision(options.pluginConfig, options.hostCredential);
         const sources = skillSources(options.pluginConfig, workspaceDirForAgent(api.config, agentId));
-        return save(lastSkillsResults, await runStewardSkillsPass(skillsPassOptions(skills, common, runner, catalog, decision, sources)));
+        const passResult = await runStewardSkillsPass(skillsPassOptions(skills, common, runner, catalog, decision, sources));
+        if (skills.autoApplyEnabled && passResult.status === "ok" && sources?.length && !signal.aborted) {
+          const applied = await autoApplySkillProposals({
+            db: store.db,
+            agentId,
+            allowedSources: sources,
+            kinds: skills.autoApplyKinds,
+            maxPerRun: skills.autoApplyMaxPerRun,
+            gates: {
+              minRecallGainPp: skills.minRecallGainPp,
+              maxFalseActivationPp: skills.maxFalseActivationPp,
+              maxCriticalRegressions: skills.maxCriticalRegressions,
+              minPositivesEvaluated: skills.minPositivesEvaluated,
+              minNegativesEvaluated: skills.minNegativesEvaluated,
+              minSamplesEvaluated: skills.minSamplesPerSkill,
+              maxReplayFailureRate: skills.maxReplayFailureRate,
+            },
+            minPitfallEvidence: skills.minPitfallEvidence,
+            signal,
+          });
+          passResult.autoApplied = applied.applied.length;
+          passResult.autoSuperseded = applied.superseded.length;
+          if (applied.errors.length) passResult.errors.push(...applied.errors);
+        }
+        return save(lastSkillsResults, passResult);
+      }
+      case MAINTENANCE_KIND: {
+        const memory = options.memory?.();
+        if (!memory) break;
+        if (!manual && !workDue(store, MAINTENANCE_KIND, agentId)) return save(lastMaintenanceResults, maintenanceNotDue(store, agentId));
+        const { manager, error } = await memory.getMemorySearchManager({ cfg: api.config, agentId });
+        if (!manager) throw new Error(error ?? "memory manager unavailable");
+        if (!manager.listMaintenanceTasks || !manager.updateMaintenanceTask || !manager.readFile) break;
+        const maintenanceManager: MaintenanceMemoryManager = {
+          listMaintenanceTasks: params => manager.listMaintenanceTasks!(params),
+          updateMaintenanceTask: params => manager.updateMaintenanceTask!(params),
+          readFile: params => manager.readFile!(params),
+          ...(manager.auditQuality ? { auditQuality: params => manager.auditQuality!(params) } : {}),
+        };
+        const qaCfg = options.pluginConfig?.qualityAudit;
+        const decision = qaCfg?.enabled && maintenance.autoAuditQuality
+          ? await skillReplayDecision(options.pluginConfig, options.hostCredential)
+          : undefined;
+        return save(lastMaintenanceResults, await runStewardMaintenancePass({
+          ...common,
+          manager: maintenanceManager,
+          runner,
+          ...(qaCfg?.enabled && decision?.apiKey ? {
+            qualityAudit: {
+              enabled: true,
+              corpora: qaCfg.corpora,
+              minNoise: qaCfg.minNoise,
+              apiKey: decision.apiKey,
+              ...(decision.endpoint ? { endpoint: decision.endpoint } : {}),
+              ...(decision.model ? { model: decision.model } : {}),
+              timeoutMs: options.pluginConfig?.decisionModel.timeoutMs ?? DEFAULTS.decisionModel.timeoutMs,
+            },
+          } : {}),
+          intervalMinutes: maintenance.intervalMinutes,
+          maxTasksPerRun: maintenance.maxTasksPerRun,
+          maxContextChars: maintenance.maxContextChars,
+          timeoutMs: maintenance.timeoutMs,
+          autoAuditQuality: maintenance.autoAuditQuality,
+          auditMaxPagesPerRun: maintenance.auditMaxPagesPerRun,
+        }));
       }
     }
     return { status: "unavailable" };
@@ -780,7 +880,7 @@ export function createStewardRuntime(api: Pick<OpenClawPluginApi, "config" | "on
     await drainTranscriptWorkers();
   };
 
-  const scheduled = [options.config.peopleShadow, options.config.captainsLog, outcomeLedger, expectations, crystals, overnight, skills];
+  const scheduled = [options.config.peopleShadow, options.config.captainsLog, outcomeLedger, expectations, crystals, overnight, skills, maintenance];
   const enabled = api.registrationMode !== "cli-metadata" && options.config.enabled && scheduled.some(pass => pass.enabled);
   if (enabled) {
     api.on("gateway_start", () => {
@@ -831,6 +931,7 @@ export function createStewardRuntime(api: Pick<OpenClawPluginApi, "config" | "on
     lastCrystalsResults: () => new Map(lastCrystalsResults),
     lastOvernightResults: () => new Map(lastOvernightResults),
     lastSkillsResults: () => new Map(lastSkillsResults),
+    lastMaintenanceResults: () => new Map(lastMaintenanceResults),
     enabled,
   };
 }
@@ -909,6 +1010,7 @@ export function registerStewardCli(
             crystals: options.config.crystals.enabled,
             overnight: options.config.overnight.enabled,
             skills: options.config.skills.enabled,
+            maintenance: options.config.maintenance.enabled,
             fleetCommons: options.pluginConfig?.fleetCommons.enabled ?? false,
             counts: summarize(items),
             quarantined: items.filter(item => item.status === "quarantined")
@@ -1143,6 +1245,29 @@ export function registerStewardCli(
             const result = await runStewardSkillsPass(skillsPassOptions(options.config.skills, {
               agentId: opts.agent, workStore: store, owner: `steward-cli:${process.pid}:${randomUUID()}`, ignoreDueAt: true,
             }, runner, catalog, await skillReplayDecision(options.pluginConfig, options.hostCredential), sources));
+            if (options.config.skills.autoApplyEnabled && result.status === "ok" && sources?.length) {
+              const applied = await autoApplySkillProposals({
+                db: store.db,
+                agentId: opts.agent,
+                allowedSources: sources,
+                kinds: options.config.skills.autoApplyKinds,
+                maxPerRun: options.config.skills.autoApplyMaxPerRun,
+                gates: {
+                  minRecallGainPp: options.config.skills.minRecallGainPp,
+                  maxFalseActivationPp: options.config.skills.maxFalseActivationPp,
+                  maxCriticalRegressions: options.config.skills.maxCriticalRegressions,
+                  minPositivesEvaluated: options.config.skills.minPositivesEvaluated,
+                  minNegativesEvaluated: options.config.skills.minNegativesEvaluated,
+                  minSamplesEvaluated: options.config.skills.minSamplesPerSkill,
+                  maxReplayFailureRate: options.config.skills.maxReplayFailureRate,
+                },
+                minPitfallEvidence: options.config.skills.minPitfallEvidence,
+                signal: new AbortController().signal,
+              });
+              result.autoApplied = applied.applied.length;
+              result.autoSuperseded = applied.superseded.length;
+              if (applied.errors.length) result.errors.push(...applied.errors);
+            }
             console.log(JSON.stringify(result, null, 2));
             if (result.status === "failed") process.exitCode = 1;
           });
@@ -1200,6 +1325,84 @@ export function registerStewardCli(
         // A preview never writes: it reads through a read-only connection and never opens (or migrates) the work store.
         if (opts.dryRun) withReadOnlyDb(dbPath, apply);
         else withStore(dbPath, store => apply(store.db));
+      });
+    root.command("skill-revert <id>").description("Revert one applied proposal back to its saved pre-apply base_content snapshot")
+      .option("--agent <id>", "Agent id", "main")
+      .option("--by <name>", "Reviewer recorded on the revert")
+      .option("--note <text>", "Reason recorded on the revert")
+      .option("--lock-wait-ms <n>", "Wait for another apply/revert of the same SKILL.md (0 = indefinitely)",
+        String(DEFAULTS.steward.skillApply.lockWaitMs))
+      .option("--lock-stale-ms <n>", "Break an uncheckable (other-host) lock older than this (0 = never)",
+        String(DEFAULTS.steward.skillApply.lockStaleMs))
+      .action((id: string, opts: { agent: string; by?: string; note?: string; lockWaitMs: string; lockStaleMs: string }) => {
+        const lockWaitMs = nonNegativeIntOption(opts.lockWaitMs, "--lock-wait-ms");
+        const lockStaleMs = nonNegativeIntOption(opts.lockStaleMs, "--lock-stale-ms");
+        const dbPath = knownAgent(cfg, opts.agent);
+        const allowedSources = skillSources(options.pluginConfig, workspaceDirForAgent(cfg, opts.agent)) ?? [];
+        if (!existsSync(dbPath)) return proposalFailure(new SkillProposalError("not_found", `Skill proposal ${id} not found`));
+        withStore(dbPath, store => {
+          try {
+            const result = revertAppliedProposal(store.db, { id, agentId: opts.agent, allowedSources, lockWaitMs, lockStaleMs,
+              ...(opts.by === undefined ? {} : { reviewedBy: opts.by }), ...(opts.note === undefined ? {} : { note: opts.note }) });
+            console.log(JSON.stringify(result, null, 2));
+          } catch (error) { proposalFailure(error); }
+        });
+      });
+    root.command("maintenance").description("Run one Steward maintenance pass to drain maintenance_tasks and optional quality_audit")
+      .option("--agent <id>", "Agent id", "main")
+      .action(async (opts: { agent: string }) => {
+        const dbPath = knownAgent(cfg, opts.agent);
+        const memory = options.memory?.();
+        if (!memory) { console.log(JSON.stringify({ status: "unavailable" })); process.exitCode = 1; return; }
+        const { manager, error } = await memory.getMemorySearchManager({ cfg, agentId: opts.agent });
+        if (!manager || !manager.listMaintenanceTasks || !manager.updateMaintenanceTask || !manager.readFile) {
+          console.log(JSON.stringify({ status: "unavailable", reason: error ?? "memory manager unavailable" }));
+          process.exitCode = 1;
+          return;
+        }
+        try {
+          const qaCfg = options.pluginConfig?.qualityAudit;
+          const decision = qaCfg?.enabled && options.config.maintenance.autoAuditQuality
+            ? await skillReplayDecision(options.pluginConfig, options.hostCredential)
+            : undefined;
+          const maintenanceManager: MaintenanceMemoryManager = {
+            listMaintenanceTasks: params => manager.listMaintenanceTasks!(params),
+            updateMaintenanceTask: params => manager.updateMaintenanceTask!(params),
+            readFile: params => manager.readFile!(params),
+            ...(manager.auditQuality ? { auditQuality: params => manager.auditQuality!(params) } : {}),
+          };
+          await withStoreAsync(dbPath, async store => {
+            const result = await runStewardMaintenancePass({
+              agentId: opts.agent,
+              workStore: store,
+              owner: `steward-cli:${process.pid}:${randomUUID()}`,
+              ignoreDueAt: true,
+              manager: maintenanceManager,
+              runner: options.createRunner(),
+              ...(qaCfg?.enabled && decision?.apiKey ? {
+                qualityAudit: {
+                  enabled: true,
+                  corpora: qaCfg.corpora,
+                  minNoise: qaCfg.minNoise,
+                  apiKey: decision.apiKey,
+                  ...(decision.endpoint ? { endpoint: decision.endpoint } : {}),
+                  ...(decision.model ? { model: decision.model } : {}),
+                  timeoutMs: options.pluginConfig?.decisionModel.timeoutMs ?? DEFAULTS.decisionModel.timeoutMs,
+                },
+              } : {}),
+              intervalMinutes: options.config.maintenance.intervalMinutes,
+              maxTasksPerRun: options.config.maintenance.maxTasksPerRun,
+              maxContextChars: options.config.maintenance.maxContextChars,
+              timeoutMs: options.config.maintenance.timeoutMs,
+              autoAuditQuality: options.config.maintenance.autoAuditQuality,
+              auditMaxPagesPerRun: options.config.maintenance.auditMaxPagesPerRun,
+            });
+            console.log(JSON.stringify(result, null, 2));
+            if (result.status === "failed") process.exitCode = 1;
+          });
+        } finally {
+          try { await memory.release?.(opts.agent); } catch {}
+        }
       });
     /** `--x <n>` hours, `0` allowed. */
     const hoursOption = (value: string, flag: string) => {

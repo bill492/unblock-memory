@@ -131,6 +131,9 @@ export type UnblockMemoryConfig = {
         };
         todos: {
             maxOpen: number;
+            autoResolve: boolean;
+            incompleteIdentityExpireMinutes: number;
+            softDeleteReviewExpireMinutes: number;
         };
         learning: PeopleLearningConfig;
     };

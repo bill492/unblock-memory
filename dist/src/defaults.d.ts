@@ -153,6 +153,9 @@ export declare const DEFAULTS: ReadonlyDefaults<{
     people: {
         defaultWhispererMaxChars: number;
         defaultTodosMaxOpen: number;
+        todosAutoResolve: boolean;
+        todosIncompleteIdentityExpireMinutes: number;
+        todosSoftDeleteReviewExpireMinutes: number;
         backgroundMaxWords: number;
         primerExcerptChars: number;
         primerBatchSize: number;

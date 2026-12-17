@@ -45,7 +45,8 @@ const SKILL_PROPOSALS_SCHEMA = `CREATE TABLE IF NOT EXISTS skill_proposals (
   reviewed_by TEXT,
   review_note TEXT,
   applied_at_ms INTEGER,
-  applied_path TEXT
+  applied_path TEXT,
+  base_content TEXT
 ) STRICT;
 CREATE INDEX IF NOT EXISTS idx_skill_proposals_agent_status ON skill_proposals(agent_id, status, created_at_ms);
 CREATE INDEX IF NOT EXISTS idx_skill_proposals_subject ON skill_proposals(agent_id, kind, skill_name, status);
@@ -105,6 +106,7 @@ function proposal(row) {
         createdAtMs: Number(row.created_at_ms), updatedAtMs: Number(row.updated_at_ms),
         reviewedAtMs: nullableNumber(row.reviewed_at_ms), reviewedBy: nullableText(row.reviewed_by), reviewNote: nullableText(row.review_note),
         appliedAtMs: nullableNumber(row.applied_at_ms), appliedPath: nullableText(row.applied_path),
+        baseContent: nullableText(row.base_content),
     };
 }
 function hasTable(db) {
@@ -115,19 +117,24 @@ function hasTable(db) {
         return false;
     }
 }
-/** Create the table and register `memory_schema('skill_proposals', 1)`. Idempotent; refuses unknown future versions. */
+/** Create or upgrade the table and register `memory_schema('skill_proposals', 1)`. Additive nullable columns stay rollback-safe. */
 export function ensureSkillProposalsSchema(db) {
+    const hasBaseContentColumn = () => db.prepare("PRAGMA table_info(skill_proposals)").all().some(col => col.name === "base_content");
     const ready = () => {
         if (!tableExists(db, "memory_schema"))
             return false;
         const version = db.prepare("SELECT version FROM memory_schema WHERE component=?").get(SKILL_PROPOSALS_COMPONENT)?.version;
-        if (version !== undefined && version !== SKILL_PROPOSALS_SCHEMA_VERSION)
+        if (version !== undefined && version !== SKILL_PROPOSALS_SCHEMA_VERSION) {
             throw new Error("Unsupported skill_proposals schema version");
-        return version === SKILL_PROPOSALS_SCHEMA_VERSION && tableExists(db, TABLE);
+        }
+        return version === SKILL_PROPOSALS_SCHEMA_VERSION && tableExists(db, TABLE) && hasBaseContentColumn();
     };
     const install = () => {
         db.exec("CREATE TABLE IF NOT EXISTS memory_schema (component TEXT PRIMARY KEY, version INTEGER NOT NULL) STRICT");
         db.exec(SKILL_PROPOSALS_SCHEMA);
+        if (!hasBaseContentColumn()) {
+            db.exec("ALTER TABLE skill_proposals ADD COLUMN base_content TEXT");
+        }
         db.prepare("INSERT OR IGNORE INTO memory_schema VALUES (?,?)").run(SKILL_PROPOSALS_COMPONENT, SKILL_PROPOSALS_SCHEMA_VERSION);
     };
     // Joins a caller's transaction (a fenced commit) instead of nesting `BEGIN`.
@@ -249,18 +256,49 @@ export function markSkillProposalApplied(db, input) {
     const nowMs = requireNow(input.nowMs);
     if (!hasTable(db))
         throw new SkillProposalError("not_found", `Skill proposal ${input.id} not found`);
+    ensureSkillProposalsSchema(db);
     return inTransaction(db, () => {
         const current = requireProposal(db, input.id, input.agentId);
         if (current.status !== "approved")
             throw new SkillProposalError("invalid_state", `Skill proposal ${input.id} is ${current.status}, not approved`);
-        db.prepare(`UPDATE skill_proposals SET status='applied', applied_at_ms=?, applied_path=?, updated_at_ms=?
-      WHERE id=? AND agent_id=? AND status='approved'`).run(nowMs, appliedPath, nowMs, input.id, input.agentId);
+        db.prepare(`UPDATE skill_proposals SET status='applied', applied_at_ms=?, applied_path=?, base_content=?, updated_at_ms=?
+      WHERE id=? AND agent_id=? AND status='approved'`)
+            .run(nowMs, appliedPath, input.baseContent ?? null, nowMs, input.id, input.agentId);
         if (current.kind !== "new_skill" && current.baseSha256) {
             db.prepare(`UPDATE skill_proposals SET status='superseded', updated_at_ms=?
         WHERE agent_id=? AND id!=? AND skill_path=? AND kind!='new_skill' AND base_sha256=? AND status IN ('pending','approved')`)
                 .run(nowMs, input.agentId, input.id, current.skillPath, current.baseSha256);
         }
         return requireProposal(db, input.id, input.agentId);
+    });
+}
+/** Mark a stale `pending` or `approved` proposal `superseded` (e.g. target drifted before auto-apply). */
+export function supersedeSkillProposal(db, input) {
+    const nowMs = requireNow(input.nowMs);
+    if (!hasTable(db))
+        throw new SkillProposalError("not_found", `Skill proposal ${input.id} not found`);
+    return inTransaction(db, () => {
+        const current = requireProposal(db, input.id, input.agentId);
+        if (current.status !== "pending" && current.status !== "approved") {
+            throw new SkillProposalError("invalid_state", `Skill proposal ${input.id} is ${current.status}, not pending or approved`);
+        }
+        db.prepare(`UPDATE skill_proposals SET status='superseded', review_note=COALESCE(?, review_note), updated_at_ms=?
+      WHERE id=? AND agent_id=? AND status IN ('pending','approved')`)
+            .run(optionalText(input.note), nowMs, input.id, input.agentId);
+        return requireProposal(db, input.id, input.agentId);
+    });
+}
+/** Revert an auto-approved row back to `pending` when a transient lock/abort interrupts apply before writing. */
+export function requeueAutoApprovedProposal(db, input) {
+    const nowMs = requireNow(input.nowMs);
+    if (!hasTable(db))
+        return false;
+    return inTransaction(db, () => {
+        const res = db.prepare(`UPDATE skill_proposals
+      SET status='pending', reviewed_at_ms=NULL, reviewed_by=NULL, review_note=NULL, updated_at_ms=?
+      WHERE id=? AND agent_id=? AND status='approved' AND reviewed_by=?`)
+            .run(nowMs, input.id, input.agentId, input.reviewedBy);
+        return Number(res.changes) > 0;
     });
 }
 function isInside(root, target) {
@@ -822,6 +860,7 @@ function applyUnderLock(db, input, target) {
             if (!live)
                 throw new SkillProposalError("conflict", `Skill proposal ${input.id} changed during apply`);
             return markSkillProposalApplied(db, { id: current.id, agentId: current.agentId, appliedPath: target,
+                baseContent: plan.prior?.toString("utf8") ?? null,
                 ...(input.nowMs === undefined ? {} : { nowMs: input.nowMs }) });
         });
         return { status: "applied", proposal: applied, targetPath: target, diff: plan.diff, bytesWritten };
@@ -838,6 +877,112 @@ function applyUnderLock(db, input, target) {
             }
         }
         throw error;
+    }
+}
+function prepareRevert(db, input) {
+    if (db.isTransaction)
+        throw new Error("Skill revert must own its publication transaction");
+    if (!hasTable(db))
+        throw new SkillProposalError("not_found", `Skill proposal ${input.id} not found`);
+    const lockWaitMs = input.lockWaitMs ?? DEFAULT_LOCK_WAIT_MS, lockStaleMs = input.lockStaleMs ?? DEFAULT_LOCK_STALE_MS;
+    for (const [name, value] of [["lockWaitMs", lockWaitMs], ["lockStaleMs", lockStaleMs]]) {
+        if (!Number.isSafeInteger(value) || value < 0)
+            throw new SkillProposalError("invalid_input", `${name} must be a non-negative integer`);
+    }
+    const current = requireProposal(db, input.id, input.agentId);
+    if (current.status !== "applied" || !current.appliedPath) {
+        throw new SkillProposalError("invalid_state", `Skill proposal ${input.id} is ${current.status}, not applied`);
+    }
+    if (current.kind !== "new_skill" && current.baseContent === null) {
+        throw new SkillProposalError("invalid_state", `Skill proposal ${input.id} has no saved pre-apply base_content snapshot`);
+    }
+    const target = confinedTarget(current.appliedPath, input.allowedSources);
+    return { target, lockWaitMs, lockStaleMs };
+}
+function revertUnderLock(db, input, target) {
+    const current = requireProposal(db, input.id, input.agentId);
+    if (current.status !== "applied" || !current.appliedPath) {
+        throw new SkillProposalError("invalid_state", `Skill proposal ${input.id} is ${current.status}, not applied`);
+    }
+    if (confinedTarget(current.appliedPath, input.allowedSources) !== target) {
+        throw new SkillProposalError("conflict", `Skill proposal ${input.id} target changed during revert`);
+    }
+    const live = statSync(target, { throwIfNoEntry: false });
+    const bytes = live?.isFile() ? readFileSync(target) : undefined;
+    const appliedSha = sha256(current.proposedContent);
+    const action = current.kind === "new_skill" ? "deleted" : "restored";
+    if (action === "restored" && current.baseContent === null) {
+        throw new SkillProposalError("invalid_state", `Skill proposal ${input.id} has no saved pre-apply base_content snapshot`);
+    }
+    // Crash recovery: if an earlier revert already restored/deleted the file before failing its DB write, finish the DB commit.
+    const alreadyReverted = action === "deleted"
+        ? !live
+        : Boolean(bytes && current.baseContent !== null && sha256(bytes) === sha256(current.baseContent));
+    if (!alreadyReverted && (!bytes || !live || sha256(bytes) !== appliedSha)) {
+        throw new SkillProposalError("conflict", `${target} changed since proposal ${input.id} was applied; refusing to overwrite`);
+    }
+    const mode = live ? live.mode & 0o777 : 0o644;
+    let mutatedDisk = false;
+    try {
+        if (alreadyReverted) {
+            fsyncDirectory(dirname(target));
+        }
+        else if (action === "deleted") {
+            unlinkSync(target);
+            fsyncDirectory(dirname(target));
+            mutatedDisk = true;
+        }
+        else {
+            replaceAtomically(target, current.baseContent, mode, appliedSha);
+            mutatedDisk = true;
+        }
+        const nowMs = requireNow(input.nowMs);
+        const updated = immediateTransaction(db, () => {
+            db.prepare(`UPDATE skill_proposals SET status='rejected', reviewed_at_ms=?, reviewed_by=COALESCE(?, reviewed_by),
+        review_note=?, updated_at_ms=? WHERE id=? AND agent_id=? AND status='applied'`)
+                .run(nowMs, optionalText(input.reviewedBy) ?? "steward:revert", optionalText(input.note) ?? "reverted applied proposal", nowMs, current.id, current.agentId);
+            return requireProposal(db, current.id, current.agentId);
+        });
+        return { status: "reverted", proposal: updated, targetPath: target, action };
+    }
+    catch (error) {
+        // Roll back our own disk change if the DB commit failed so file and row stay consistent.
+        if (mutatedDisk && bytes) {
+            try {
+                if (action === "deleted")
+                    createFileExclusively(target, current.proposedContent, mode);
+                else
+                    replaceAtomically(target, bytes, mode, sha256(current.baseContent));
+            }
+            catch {
+                // Crash recovery on the next revert will reconcile if rollback also fails.
+            }
+        }
+        throw error;
+    }
+}
+/** Revert an `applied` proposal back to its saved `base_content` snapshot (or delete a `new_skill` file). */
+export function revertAppliedProposal(db, input) {
+    const plan = prepareRevert(db, input);
+    const release = acquireApplyLock(dirname(plan.target), plan.lockWaitMs, plan.lockStaleMs);
+    try {
+        return revertUnderLock(db, input, plan.target);
+    }
+    finally {
+        release();
+    }
+}
+/** Async, abortable variant of {@link revertAppliedProposal}. */
+export async function revertAppliedProposalAsync(db, input, signal) {
+    signal.throwIfAborted();
+    const plan = prepareRevert(db, input);
+    const release = await waitForApplyLock(dirname(plan.target), plan.lockWaitMs, plan.lockStaleMs, signal);
+    try {
+        signal.throwIfAborted();
+        return revertUnderLock(db, input, plan.target);
+    }
+    finally {
+        release();
     }
 }
 /* ───────────────────────────── Reads ───────────────────────────── */

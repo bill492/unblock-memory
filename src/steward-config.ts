@@ -6,7 +6,9 @@ import { DEFAULT_EMOTIONAL_SALIENCE_OPTIONS } from "./emotional-salience.js";
 import { isHttpsOrLoopbackUrl, isRecord } from "./guards.js";
 import { MAX_TIMEOUT_MS } from "./long-timer.js";
 import { CRYSTALS_DEFAULTS } from "./steward-crystals.js";
+import { MAINTENANCE_DEFAULTS } from "./steward-maintenance.js";
 import { SKILLS_DEFAULTS } from "./steward-skills.js";
+import { SKILL_PROPOSAL_KINDS, type SkillProposalKind } from "./skill-proposals-store.js";
 import { DEFAULTS } from "./defaults.js";
 
 const efforts = ["off", "minimal", "low", "medium", "high", "xhigh"] as const;
@@ -260,13 +262,18 @@ type StewardOvernightConfig = {
 };
 /**
  * Self-writing skills (`steward-skills.ts`): replay-validated description updates, grounded pitfall patches and
- * crystal-mined new skills, all written as `pending` rows in `skill_proposals`. Review-only: the Steward never writes a
- * live `SKILL.md`; only `memory-steward skill-apply` does, on an operator-approved proposal. Every field mirrors
- * `SKILLS_DEFAULTS`; `0` = unlimited for caps, budgets and timeouts.
+ * crystal-mined new skills, with optional zero-human-review background auto-apply (capturing `base_content` rollback
+ * snapshots before writing any live `SKILL.md`). Every field mirrors `SKILLS_DEFAULTS`; `0` = unlimited for caps,
+ * budgets and timeouts.
  */
 type StewardSkillsConfig = { enabled: boolean } & {
-  -readonly [K in keyof typeof SKILLS_DEFAULTS]: (typeof SKILLS_DEFAULTS)[K] extends readonly string[] ? string[]
+  -readonly [K in keyof typeof SKILLS_DEFAULTS]: K extends "autoApplyKinds" ? SkillProposalKind[]
+    : (typeof SKILLS_DEFAULTS)[K] extends readonly string[] ? string[]
     : (typeof SKILLS_DEFAULTS)[K] extends boolean ? boolean : number;
+};
+/** Autonomous background consumer for `maintenance_tasks` + incremental `quality_audit` (`steward-maintenance.ts`). */
+type StewardMaintenanceConfig = { enabled: boolean } & {
+  -readonly [K in keyof typeof MAINTENANCE_DEFAULTS]: (typeof MAINTENANCE_DEFAULTS)[K] extends boolean ? boolean : number;
 };
 export type StewardConfig = {
   enabled: boolean; model: string; reasoning: typeof efforts[number]; endpoint: string;
@@ -278,6 +285,7 @@ export type StewardConfig = {
   captainsLog: StewardCaptainsLogConfig; outcomeLedger: StewardOutcomeLedgerConfig;
   expectations: StewardExpectationsConfig; crystals: StewardCrystalsConfig; overnight: StewardOvernightConfig;
   skills: StewardSkillsConfig;
+  maintenance: StewardMaintenanceConfig;
 };
 
 const DEFAULT_STEWARD_CONFIG: StewardConfig = {
@@ -389,11 +397,12 @@ const DEFAULT_STEWARD_CONFIG: StewardConfig = {
     dailyLogMaxSources: DEFAULTS.steward.overnightDailyLogMaxSources,
     timeoutMs: 0,
   },
-  // Default-on is safe: proposals are review-only and nothing touches a live skill without an operator apply.
   skills: {
     enabled: true, ...SKILLS_DEFAULTS, allowedCorpora: [...SKILLS_DEFAULTS.allowedCorpora],
     allowedAudiences: [...SKILLS_DEFAULTS.allowedAudiences], allowedChatTypes: [...SKILLS_DEFAULTS.allowedChatTypes],
+    autoApplyKinds: [...SKILLS_DEFAULTS.autoApplyKinds],
   },
+  maintenance: { enabled: true, ...MAINTENANCE_DEFAULTS },
 };
 
 function section(value: unknown = {}, defaults: object, label: string, optional: string[] = []) {
@@ -709,6 +718,22 @@ function resolveSkills(value: unknown): StewardSkillsConfig {
     newSkillMinBrightness: f.unit("newSkillMinBrightness"),
     coverageMinOverlap: f.unit("coverageMinOverlap"),
     timeoutMs: f.int("timeoutMs"),
+    autoApplyEnabled: f.bool("autoApplyEnabled"),
+    autoApplyKinds: f.enumList("autoApplyKinds", SKILL_PROPOSAL_KINDS),
+    autoApplyMaxPerRun: f.int("autoApplyMaxPerRun"),
+  };
+}
+
+function resolveMaintenance(value: unknown): StewardMaintenanceConfig {
+  const f = sectionFields(section(value, DEFAULT_STEWARD_CONFIG.maintenance, "steward.maintenance"), "maintenance");
+  return {
+    enabled: f.bool("enabled"),
+    intervalMinutes: f.int("intervalMinutes", 1),
+    maxTasksPerRun: f.int("maxTasksPerRun"),
+    maxContextChars: f.int("maxContextChars"),
+    timeoutMs: f.int("timeoutMs"),
+    autoAuditQuality: f.bool("autoAuditQuality"),
+    auditMaxPagesPerRun: f.int("auditMaxPagesPerRun"),
   };
 }
 
@@ -733,6 +758,7 @@ export function resolveStewardConfig(value: unknown): StewardConfig {
     crystals: resolveCrystals(c.crystals),
     overnight: resolveOvernight(c.overnight),
     skills: resolveSkills(c.skills),
+    maintenance: resolveMaintenance(c.maintenance),
   };
 }
 

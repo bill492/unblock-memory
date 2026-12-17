@@ -4,7 +4,9 @@ import { DEFAULT_EMOTIONAL_SALIENCE_OPTIONS } from "./emotional-salience.js";
 import { isHttpsOrLoopbackUrl, isRecord } from "./guards.js";
 import { MAX_TIMEOUT_MS } from "./long-timer.js";
 import { CRYSTALS_DEFAULTS } from "./steward-crystals.js";
+import { MAINTENANCE_DEFAULTS } from "./steward-maintenance.js";
 import { SKILLS_DEFAULTS } from "./steward-skills.js";
+import { SKILL_PROPOSAL_KINDS } from "./skill-proposals-store.js";
 import { DEFAULTS } from "./defaults.js";
 const efforts = ["off", "minimal", "low", "medium", "high", "xhigh"];
 const searchRankings = ["retrieval", "decision"];
@@ -123,11 +125,12 @@ const DEFAULT_STEWARD_CONFIG = {
         dailyLogMaxSources: DEFAULTS.steward.overnightDailyLogMaxSources,
         timeoutMs: 0,
     },
-    // Default-on is safe: proposals are review-only and nothing touches a live skill without an operator apply.
     skills: {
         enabled: true, ...SKILLS_DEFAULTS, allowedCorpora: [...SKILLS_DEFAULTS.allowedCorpora],
         allowedAudiences: [...SKILLS_DEFAULTS.allowedAudiences], allowedChatTypes: [...SKILLS_DEFAULTS.allowedChatTypes],
+        autoApplyKinds: [...SKILLS_DEFAULTS.autoApplyKinds],
     },
+    maintenance: { enabled: true, ...MAINTENANCE_DEFAULTS },
 };
 function section(value = {}, defaults, label, optional = []) {
     if (!isRecord(value))
@@ -440,6 +443,21 @@ function resolveSkills(value) {
         newSkillMinBrightness: f.unit("newSkillMinBrightness"),
         coverageMinOverlap: f.unit("coverageMinOverlap"),
         timeoutMs: f.int("timeoutMs"),
+        autoApplyEnabled: f.bool("autoApplyEnabled"),
+        autoApplyKinds: f.enumList("autoApplyKinds", SKILL_PROPOSAL_KINDS),
+        autoApplyMaxPerRun: f.int("autoApplyMaxPerRun"),
+    };
+}
+function resolveMaintenance(value) {
+    const f = sectionFields(section(value, DEFAULT_STEWARD_CONFIG.maintenance, "steward.maintenance"), "maintenance");
+    return {
+        enabled: f.bool("enabled"),
+        intervalMinutes: f.int("intervalMinutes", 1),
+        maxTasksPerRun: f.int("maxTasksPerRun"),
+        maxContextChars: f.int("maxContextChars"),
+        timeoutMs: f.int("timeoutMs"),
+        autoAuditQuality: f.bool("autoAuditQuality"),
+        auditMaxPagesPerRun: f.int("auditMaxPagesPerRun"),
     };
 }
 export function resolveStewardConfig(value) {
@@ -464,6 +482,7 @@ export function resolveStewardConfig(value) {
         crystals: resolveCrystals(c.crystals),
         overnight: resolveOvernight(c.overnight),
         skills: resolveSkills(c.skills),
+        maintenance: resolveMaintenance(c.maintenance),
     };
 }
 /**

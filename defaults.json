@@ -146,6 +146,9 @@
   "people": {
     "defaultWhispererMaxChars": 1200,
     "defaultTodosMaxOpen": 1000,
+    "todosAutoResolve": true,
+    "todosIncompleteIdentityExpireMinutes": 10080,
+    "todosSoftDeleteReviewExpireMinutes": 10080,
     "backgroundMaxWords": 70,
     "primerExcerptChars": 6000,
     "primerBatchSize": 4,

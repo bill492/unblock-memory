@@ -131,7 +131,12 @@ export type UnblockMemoryConfig = {
     enabled: boolean;
     whisperer: { enabled: boolean; maxChars: number; siblingChatTypes: readonly ChatType[] };
     slackDirectory?: { maxEntriesPerRun: number; autoSyncIntervalMinutes: number; autoSyncMaxEntriesPerRun: number };
-    todos: { maxOpen: number };
+    todos: {
+      maxOpen: number;
+      autoResolve: boolean;
+      incompleteIdentityExpireMinutes: number;
+      softDeleteReviewExpireMinutes: number;
+    };
     learning: PeopleLearningConfig;
   };
   skillWhisperer: Partial<typeof SKILL_LIMITS> & {
@@ -204,7 +209,12 @@ export const DEFAULT_PEOPLE_CONFIG: UnblockMemoryConfig["people"] = {
     autoSyncIntervalMinutes: DEFAULTS.people.slackAutoSyncIntervalMinutes,
     autoSyncMaxEntriesPerRun: DEFAULTS.people.slackAutoSyncMaxEntriesPerRun,
   },
-  todos: { maxOpen: DEFAULTS.people.defaultTodosMaxOpen },
+  todos: {
+    maxOpen: DEFAULTS.people.defaultTodosMaxOpen,
+    autoResolve: DEFAULTS.people.todosAutoResolve,
+    incompleteIdentityExpireMinutes: DEFAULTS.people.todosIncompleteIdentityExpireMinutes,
+    softDeleteReviewExpireMinutes: DEFAULTS.people.todosSoftDeleteReviewExpireMinutes,
+  },
   learning: DEFAULT_LEARNING,
 };
 
@@ -780,7 +790,8 @@ function resolvePeople(value: unknown, ooda: boolean): UnblockMemoryConfig["peop
   const enabled = boolean(people.enabled, false, "unblock-memory people.enabled");
   const whispererRecord = checkedConfig(people.whisperer ?? {}, ["enabled", "maxChars", "siblingChatTypes"], "people.whisperer");
   const whispererEnabled = boolean(whispererRecord.enabled, false, "unblock-memory people.whisperer.enabled");
-  const todosRecord = checkedConfig(people.todos ?? {}, ["maxOpen"], "people.todos");
+  const todosRecord = checkedConfig(people.todos ?? {},
+    ["maxOpen", "autoResolve", "incompleteIdentityExpireMinutes", "softDeleteReviewExpireMinutes"], "people.todos");
   const directory = checkedConfig(people.slackDirectory === undefined ? {} : people.slackDirectory,
     ["maxEntriesPerRun", "autoSyncIntervalMinutes", "autoSyncMaxEntriesPerRun"], "people.slackDirectory");
 
@@ -796,6 +807,17 @@ function resolvePeople(value: unknown, ooda: boolean): UnblockMemoryConfig["peop
     },
     todos: {
       maxOpen: integer(todosRecord.maxOpen, DEFAULT_PEOPLE_CONFIG.todos.maxOpen, "people.todos.maxOpen"),
+      autoResolve: boolean(todosRecord.autoResolve, DEFAULT_PEOPLE_CONFIG.todos.autoResolve, "unblock-memory people.todos.autoResolve"),
+      incompleteIdentityExpireMinutes: integer(
+        todosRecord.incompleteIdentityExpireMinutes,
+        DEFAULT_PEOPLE_CONFIG.todos.incompleteIdentityExpireMinutes,
+        "people.todos.incompleteIdentityExpireMinutes",
+      ),
+      softDeleteReviewExpireMinutes: integer(
+        todosRecord.softDeleteReviewExpireMinutes,
+        DEFAULT_PEOPLE_CONFIG.todos.softDeleteReviewExpireMinutes,
+        "people.todos.softDeleteReviewExpireMinutes",
+      ),
     },
     slackDirectory: {
       maxEntriesPerRun: integer(directory.maxEntriesPerRun, DEFAULTS.people.slackMaxEntriesPerRun,

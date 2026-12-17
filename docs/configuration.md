@@ -578,7 +578,10 @@ contract; these tables explain their effects.
 | `people.enabled` | `false` | Store, Slack identity observation, people tools; independent of injection |
 | `people.whisperer.enabled` | `false` | Exact-identity prompt injection; requires people enabled |
 | `people.whisperer.maxChars` | `1200` | Positive character budget for injected context and primer drafts. Blurbs still have a 70-word ceiling. |
-| `people.todos.maxOpen` | `1000` | Positive open data-quality todo limit with overflow accounting |
+| `people.todos.maxOpen` | `1000` | Positive open data-quality todo limit with overflow accounting (`0` = unlimited) |
+| `people.todos.autoResolve` | `true` | Automatically reconcile administrative `people_todos` (`needs_enrichment`, `soft_delete_review`, `incomplete_slack_identity`, `overflow`) during Steward People passes |
+| `people.todos.incompleteIdentityExpireMinutes` | `10080` | Minutes after which stale `incomplete_slack_identity` todos auto-resolve (`0` = never expire by age) |
+| `people.todos.softDeleteReviewExpireMinutes` | `10080` | Minutes after which unreviewed `soft_delete_review` todos auto-resolve (`0` = never expire by age) |
 | `people.slackDirectory.maxEntriesPerRun` | `200` | `0` follows all remaining Slack directory pages. Pass a returned `nextCursor` as `cursor` with the same account to resume. |
 | `people.slackDirectory.autoSyncIntervalMinutes` | `1440` | How often Steward automatically refreshes Slack directory metadata (`is_bot`, deactivation, display names) before People Learning passes so `people_interactions` never stalls on `is_bot IS NULL`. `0` disables automatic directory sync. |
 | `people.slackDirectory.autoSyncMaxEntriesPerRun` | `0` | Maximum Slack directory entries fetched per automatic Steward refresh (`0` = all pages). |
@@ -1611,6 +1614,16 @@ feature; set `steward.enabled: false` (or disable any sub-feature individually) 
 | `steward.skills.newSkillMinHits` / `newSkillMinBrightness` | `3` / `0.75` | An STM crystal qualifies for new-skill mining at either threshold (LTM always qualifies) |
 | `steward.skills.coverageMinOverlap` | `0.5` | `0..1` token overlap at which an existing skill already covers a crystal's theme |
 | `steward.skills.timeoutMs` | `0` | `>= 0` ms per model call (`0` = unlimited) |
+| `steward.skills.autoApplyEnabled` | `true` | Automatically approve and apply qualified pending proposals after drafting (capturing a `base_content` rollback snapshot before writing any live `SKILL.md`) |
+| `steward.skills.autoApplyKinds` | `["description_update", "pitfall_patch", "new_skill"]` | Proposal kinds eligible for autonomous background auto-apply |
+| `steward.skills.autoApplyMaxPerRun` | `0` | `>= 0` proposals auto-applied per pass (`0` = unlimited) |
+| `steward.maintenance.enabled` | `true` | Starts the autonomous background `maintenance_tasks` drainer + incremental `quality_audit` pass |
+| `steward.maintenance.intervalMinutes` | `360` | `>= 1` minutes between scheduled maintenance passes |
+| `steward.maintenance.maxTasksPerRun` | `0` | `>= 0` pending maintenance tasks drained per pass (`0` = unlimited) |
+| `steward.maintenance.maxContextChars` | `8000` | `>= 0` document excerpt chars sent to the model per task (`0` = unlimited) |
+| `steward.maintenance.timeoutMs` | `0` | `>= 0` ms per model call (`0` = unlimited) |
+| `steward.maintenance.autoAuditQuality` | `true` | Run incremental `quality_audit` pages before draining `maintenance_tasks` when `qualityAudit.enabled` and decision credentials exist |
+| `steward.maintenance.auditMaxPagesPerRun` | `5` | `>= 0` `quality_audit` pages scanned per pass (`0` = until cursor exhausted) |
 
 **Enabling `deep_thought` approves sending the question plus the memory excerpts it
 opens to the Steward endpoint. Enabling the People shadow approves sending one

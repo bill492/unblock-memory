@@ -1,7 +1,7 @@
 {
   "id": "unblock-memory",
   "name": "Unblock Memory",
-  "version": "0.31.17",
+  "version": "0.31.18",
   "description": "Indexes, retrieves, and analyzes configured workspace memory with existing QMD vectors.",
   "kind": "memory",
   "activation": {
@@ -1032,7 +1032,21 @@
               "maxOpen": {
                 "type": "integer",
                 "minimum": 0,
-                "description": "Open todos kept per person before new ones fold into an overflow item. 0 = unlimited."
+                "description": "Open todos kept before new ones fold into an overflow item. 0 = unlimited."
+              },
+              "autoResolve": {
+                "type": "boolean",
+                "description": "Automatically reconcile administrative people_todos (needs_enrichment, soft_delete_review, incomplete_slack_identity, overflow) during Steward People passes. Default true."
+              },
+              "incompleteIdentityExpireMinutes": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Minutes after which stale incomplete_slack_identity todos auto-resolve (default 10080 = 7 days; 0 = never expire by age)."
+              },
+              "softDeleteReviewExpireMinutes": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Minutes after which unreviewed soft_delete_review todos auto-resolve (default 10080 = 7 days; 0 = never expire by age)."
               }
             }
           },
@@ -2852,6 +2866,67 @@
                 "type": "integer",
                 "minimum": 0,
                 "description": "Per model call; 0 = unlimited (the pass signal still aborts)."
+              },
+              "autoApplyEnabled": {
+                "type": "boolean",
+                "description": "Automatically approve and apply qualified pending skill proposals in the background (capturing a base_content rollback snapshot before writing SKILL.md). Default true."
+              },
+              "autoApplyKinds": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "enum": [
+                    "description_update",
+                    "pitfall_patch",
+                    "new_skill"
+                  ]
+                },
+                "description": "Skill proposal kinds eligible for autonomous background auto-apply. Default [\"description_update\", \"pitfall_patch\", \"new_skill\"]."
+              },
+              "autoApplyMaxPerRun": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Maximum skill proposals auto-applied per pass; 0 = unlimited."
+              }
+            }
+          },
+          "maintenance": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "Autonomous background consumer for curation maintenance_tasks (ambiguous_event_time, exact_duplicate, quality_review) plus optional incremental quality_audit scanning. Writes grounded temporal_annotations and triage notes without editing source Markdown.",
+            "properties": {
+              "enabled": {
+                "type": "boolean",
+                "description": "Run the autonomous Steward maintenance pass. Default true."
+              },
+              "intervalMinutes": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "Minimum minutes between scheduled maintenance passes. Default 360."
+              },
+              "maxTasksPerRun": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Maximum pending maintenance_tasks drained per pass; 0 = unlimited."
+              },
+              "maxContextChars": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Maximum document excerpt characters sent to the model per task; 0 = unlimited. Default 8000."
+              },
+              "timeoutMs": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Per model call timeout in milliseconds; 0 = unlimited."
+              },
+              "autoAuditQuality": {
+                "type": "boolean",
+                "description": "Run incremental quality_audit pages before draining maintenance_tasks when qualityAudit.enabled and decision credentials are available. Default true."
+              },
+              "auditMaxPagesPerRun": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Maximum quality_audit pages scanned per maintenance pass; 0 = until cursor exhausted. Default 5."
               }
             }
           }

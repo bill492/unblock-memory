@@ -13,5 +13,6 @@ export declare function registerStewardRuntime(api: OpenClawPluginApi, options: 
     lastCrystalsResults: () => Map<string, import("./steward-crystals.js").CrystalsPassResult>;
     lastOvernightResults: () => Map<string, import("./steward-overnight.js").OvernightThinkingPassResult>;
     lastSkillsResults: () => Map<string, import("./steward-skills.js").StewardSkillsPassResult>;
+    lastMaintenanceResults: () => Map<string, import("./steward-maintenance.js").StewardMaintenancePassResult>;
     enabled: boolean;
 };

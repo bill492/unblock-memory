@@ -1,7 +1,9 @@
 import type { ChatType, DecisionModelPluginConfig } from "./config.js";
 import { type HostDecisionCredential } from "./decision-client.js";
 import type { ExpectationChatType } from "./expectations-store.js";
+import { MAINTENANCE_DEFAULTS } from "./steward-maintenance.js";
 import { SKILLS_DEFAULTS } from "./steward-skills.js";
+import { type SkillProposalKind } from "./skill-proposals-store.js";
 declare const efforts: readonly ["off", "minimal", "low", "medium", "high", "xhigh"];
 declare const peopleModes: readonly ["publish", "shadow"];
 declare const confidences: readonly ["high", "medium", "low"];
@@ -247,14 +249,20 @@ type StewardOvernightConfig = {
 };
 /**
  * Self-writing skills (`steward-skills.ts`): replay-validated description updates, grounded pitfall patches and
- * crystal-mined new skills, all written as `pending` rows in `skill_proposals`. Review-only: the Steward never writes a
- * live `SKILL.md`; only `memory-steward skill-apply` does, on an operator-approved proposal. Every field mirrors
- * `SKILLS_DEFAULTS`; `0` = unlimited for caps, budgets and timeouts.
+ * crystal-mined new skills, with optional zero-human-review background auto-apply (capturing `base_content` rollback
+ * snapshots before writing any live `SKILL.md`). Every field mirrors `SKILLS_DEFAULTS`; `0` = unlimited for caps,
+ * budgets and timeouts.
  */
 type StewardSkillsConfig = {
     enabled: boolean;
 } & {
-    -readonly [K in keyof typeof SKILLS_DEFAULTS]: (typeof SKILLS_DEFAULTS)[K] extends readonly string[] ? string[] : (typeof SKILLS_DEFAULTS)[K] extends boolean ? boolean : number;
+    -readonly [K in keyof typeof SKILLS_DEFAULTS]: K extends "autoApplyKinds" ? SkillProposalKind[] : (typeof SKILLS_DEFAULTS)[K] extends readonly string[] ? string[] : (typeof SKILLS_DEFAULTS)[K] extends boolean ? boolean : number;
+};
+/** Autonomous background consumer for `maintenance_tasks` + incremental `quality_audit` (`steward-maintenance.ts`). */
+type StewardMaintenanceConfig = {
+    enabled: boolean;
+} & {
+    -readonly [K in keyof typeof MAINTENANCE_DEFAULTS]: (typeof MAINTENANCE_DEFAULTS)[K] extends boolean ? boolean : number;
 };
 export type StewardConfig = {
     enabled: boolean;
@@ -283,6 +291,7 @@ export type StewardConfig = {
     crystals: StewardCrystalsConfig;
     overnight: StewardOvernightConfig;
     skills: StewardSkillsConfig;
+    maintenance: StewardMaintenanceConfig;
 };
 export declare function resolveStewardConfig(value: unknown): StewardConfig;
 /**

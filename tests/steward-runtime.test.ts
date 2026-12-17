@@ -144,7 +144,7 @@ test("the default-on Outcome Ledger runs without a model runner and gates on its
 test("blockers lists open [BLOCKED] entries and validates its limit; disabling the ledger skips it", async t => {
   const h = harness(t, { peopleShadow: { enabled: false }, captainsLog: { enabled: false }, outcomeLedger: { enabled: false },
     expectations: { enabled: false }, crystals: { enabled: false }, overnight: { enabled: false },
-    skills: { enabled: false } });
+    skills: { enabled: false }, maintenance: { enabled: false } });
   assert.equal(h.runtime.enabled, false);
   assert.deepEqual(await h.run("blockers", "--agent", "main"), { agentId: "main", count: 0, blockers: [] });
   await assert.rejects(h.run("blockers", "--limit", "-1"), /--limit/u);
@@ -594,7 +594,7 @@ function seedCrystal(dbPath: string, id: string, tier: "stm" | "ltm" = "stm") {
 test("memory-steward crystals is read-only (never creating a database) and --run triggers one Crystals pass now", async t => {
   const fake = fakeMemory();
   const h = harness(t, { peopleShadow: { enabled: false }, captainsLog: { enabled: false }, outcomeLedger: { enabled: false },
-    expectations: { enabled: false }, overnight: { enabled: false } }, () => ({ memory: () => fake.memory }));
+    expectations: { enabled: false }, overnight: { enabled: false }, maintenance: { enabled: false } }, () => ({ memory: () => fake.memory }));
   assert.equal(h.runtime.enabled, true, "the default-on Crystals pass alone enables the background loop");
   const empty = await h.run("crystals", "--agent", "main");
   assert.deepEqual(empty.crystals, []);
@@ -642,7 +642,7 @@ test("memory-steward crystals is read-only (never creating a database) and --run
 
 test("memory-steward crystals --run reports an unavailable memory index; the tick skips Crystals without one", async t => {
   const h = harness(t, { peopleShadow: { enabled: false }, captainsLog: { enabled: false }, outcomeLedger: { enabled: false },
-    expectations: { enabled: false }, overnight: { enabled: false } });
+    expectations: { enabled: false }, overnight: { enabled: false }, maintenance: { enabled: false } });
   const exitCode = process.exitCode;
   t.after(() => { process.exitCode = exitCode; });
   assert.deepEqual(await h.run("crystals", "--run", "true"), { status: "unavailable", reason: "memory index unavailable for this agent" });
@@ -766,7 +766,7 @@ test("background ticks open the memory manager only when Crystals or Overnight i
   const fake = fakeMemory();
   const memory: StewardMemoryAccess = { ...fake.memory, deepThought: () => undefined };
   const h = harness(t, { peopleShadow: { enabled: false }, captainsLog: { enabled: false }, outcomeLedger: { enabled: false },
-    expectations: { enabled: false } }, () => ({ memory: () => memory, createRunner: () => postmortemRunner(calls) }));
+    expectations: { enabled: false }, maintenance: { enabled: false } }, () => ({ memory: () => memory, createRunner: () => postmortemRunner(calls) }));
   await h.runtime.tick();
   assert.equal(h.runtime.lastCrystalsResults().get("main")?.status, "ok");
   assert.equal(h.runtime.lastOvernightResults().get("main")?.status, "empty");
@@ -781,7 +781,7 @@ test("background ticks open the memory manager only when Crystals or Overnight i
   const quietFake = fakeMemory();
   const quietMemory: StewardMemoryAccess = { ...quietFake.memory, deepThought: () => undefined };
   const quiet = harness(t, { peopleShadow: { enabled: false }, captainsLog: { enabled: false }, outcomeLedger: { enabled: false },
-    expectations: { enabled: false }, crystals: { enabled: false },
+    expectations: { enabled: false }, crystals: { enabled: false }, maintenance: { enabled: false },
     overnight: { quietHoursStartHour: (hourNow + 2) % 24, quietHoursEndHour: (hourNow + 3) % 24 } },
   () => ({ memory: () => quietMemory, createRunner: () => postmortemRunner(calls) }));
   await quiet.runtime.tick();
@@ -792,7 +792,7 @@ test("background ticks open the memory manager only when Crystals or Overnight i
 /* ═════════════════════════ Step 4: self-writing skills + Fleet Organism ═════════════════════════ */
 
 const OTHER_PASSES_OFF = { peopleShadow: { enabled: false }, captainsLog: { enabled: false }, outcomeLedger: { enabled: false },
-  expectations: { enabled: false }, crystals: { enabled: false }, overnight: { enabled: false } };
+  expectations: { enabled: false }, crystals: { enabled: false }, overnight: { enabled: false }, maintenance: { enabled: false } };
 const LIVE_SKILL = "---\nname: deploy\ndescription: Deploy things.\n---\n\n# Deploy\n\n1. Ship it.\n";
 
 /** A workspace with one live `skills/deploy/SKILL.md`, and the plugin config whose `skills` corpus roots it. */
