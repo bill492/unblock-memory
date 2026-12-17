@@ -480,14 +480,20 @@ export function inventoryPeople(options: {
     db = new DatabaseSync(options.databasePath, { readOnly: true });
     db.exec(`PRAGMA query_only=ON; PRAGMA busy_timeout=${DEFAULTS.sqlite.peopleInventoryBusyTimeoutMs}; BEGIN`);
     const reader = new AgentTranscriptReader(db, agentId);
-    // Only omit a cold archive when both the archive and its last known transcript update
-    // predate the window. Missing or contradictory timing must still surface a coverage gap.
+    // Only omit a cold archive when it has valid positive archive/transcript timing and every
+    // recorded session activity timestamp strictly predates the window. `archived_at` records when
+    // the retention sweeper ran (not when messages occurred), so an old session swept inside the
+    // window stays excluded while missing, invalid, or contradictory timing still surfaces a gap.
     const columns = inspectTranscriptColumns(db);
-    const coldMayOverlap = columns("session_transcript_cold_archives").has("archived_at") &&
-      columns("session_windows").has("transcript_updated_at")
+    const coldCols = columns("session_transcript_cold_archives");
+    const windowCols = columns("session_windows");
+    const beforeSince = (expr: string) => `(typeof(${expr})='integer' AND ${expr}>0 AND ${expr}<$since)`;
+    const optionalBeforeSince = (col: string) => windowCols.has(col)
+      ? ` AND (w.${col} IS NULL OR ${beforeSince(`w.${col}`)})` : "";
+    const coldMayOverlap = coldCols.has("session_id") && coldCols.has("archived_at") && windowCols.has("transcript_updated_at")
       ? `EXISTS (SELECT 1 FROM session_transcript_cold_archives cold WHERE cold.session_id=w.session_id
-          AND NOT (typeof(cold.archived_at)='integer' AND cold.archived_at>0 AND cold.archived_at<$since
-            AND typeof(w.transcript_updated_at)='integer' AND w.transcript_updated_at>0 AND w.transcript_updated_at<$since))`
+          AND NOT (typeof(cold.archived_at)='integer' AND cold.archived_at>0
+            AND ${beforeSince("w.transcript_updated_at")}${optionalBeforeSince("ended_at")}${optionalBeforeSince("updated_at")}))`
       : reader.coldSql("w.session_id");
     // Check raw hot events even for a cold-marked window because an incomplete projection must remain visible.
     const sessions = db.prepare(`SELECT w.session_id sessionId, w.session_key sessionKey,
