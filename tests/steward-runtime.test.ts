@@ -15,6 +15,7 @@ import { createFleetOrganismHub } from "../src/fleet-organism-hub.js";
 import { MemoryCrystalsStore } from "../src/memory-crystals.js";
 import { OutcomeLedgerStore } from "../src/outcome-ledger.js";
 import { OUTCOME_LEDGER_KIND } from "../src/outcome-ledger.js";
+import { PeopleStore } from "../src/people-database.js";
 import { writeRecallBatch, type RecallLedgerEvent } from "../src/recall-ledger.js";
 import { listSkillProposals, sha256, upsertSkillProposal, type SkillProposalInput } from "../src/skill-proposals-store.js";
 import { resolveStewardConfig } from "../src/steward-config.js";
@@ -1259,4 +1260,41 @@ test("the post-Captain's-Log expectation check resolves its d1.2 key via the hos
   assert.deepEqual(closed.runtime.lastCaptainsLogResolutions().get("main"), { checked: 0, resolved: 0, skipped: "no_credential" });
   assert.deepEqual(tokens, []);
   assert.deepEqual(missing.endpoints, [], "a set apiKeyFile is fail-closed");
+});
+
+test("people_shadow auto-syncs stale Slack is_bot identities before running people learning", async t => {
+  const syncedAccounts: string[] = [];
+  const pluginConfig = resolveConfig({
+    people: { enabled: true, whisperer: { enabled: true }, slackDirectory: { autoSyncIntervalMinutes: 1440, autoSyncMaxEntriesPerRun: 0 } },
+  });
+  const runner: Pick<StewardRunner, "complete"> = { complete: async () => { throw new Error("unexpected model call"); } };
+  const h = harness(t, { ...OTHER_PASSES_OFF, peopleShadow: { enabled: true, mode: "publish" }, skills: { enabled: false } }, () => ({
+    pluginConfig,
+    createRunner: () => runner,
+    slackDirectory: () => ({
+      async listUsers({ accountId, onPage }) {
+        syncedAccounts.push(accountId);
+        const page = [{ id: "U_STALE", name: "Morgan", isBot: false, isDeactivated: false }];
+        if (onPage) { await onPage(page); return { entries: [], nextCursor: null }; }
+        return { entries: page, nextCursor: null };
+      },
+    }),
+  }));
+  const seed = new PeopleStore(h.dbPath, { maxOpenTodos: 10, maxBlurbChars: 1200 });
+  seed.upsertIdentity({ provider: "slack", accountScope: "default", externalId: "U_STALE", displayName: "Morgan" });
+  assert.equal(seed.findIdentity("slack", "default", "U_STALE")?.isBot, null);
+  seed.close();
+
+  await h.runtime.runNow("main", new AbortController().signal, "people_shadow");
+  assert.deepEqual(syncedAccounts, ["default"]);
+  const check = new PeopleStore(h.dbPath, { maxOpenTodos: 10, maxBlurbChars: 1200 });
+  const updated = check.findIdentity("slack", "default", "U_STALE");
+  assert.equal(updated?.isBot, false, "is_bot is backfilled automatically during people_shadow");
+  assert.ok(updated?.lastSyncedAt, "last_synced_at is stamped");
+  check.close();
+
+  // Second run within the 24h cooldown does not re-hit Slack.
+  await h.runtime.runNow("main", new AbortController().signal, "people_shadow");
+  assert.deepEqual(syncedAccounts, ["default"]);
+  assert.deepEqual(h.warnings, []);
 });

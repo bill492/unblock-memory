@@ -44,7 +44,11 @@ const MEMORY_LIMITS = { maxJudgeCandidates: memory.maxJudgeCandidates, maxConcur
 export const DEFAULT_PEOPLE_CONFIG = {
     enabled: false,
     whisperer: { enabled: false, maxChars: DEFAULTS.people.defaultWhispererMaxChars, siblingChatTypes: ["direct"] },
-    slackDirectory: { maxEntriesPerRun: DEFAULTS.people.slackMaxEntriesPerRun },
+    slackDirectory: {
+        maxEntriesPerRun: DEFAULTS.people.slackMaxEntriesPerRun,
+        autoSyncIntervalMinutes: DEFAULTS.people.slackAutoSyncIntervalMinutes,
+        autoSyncMaxEntriesPerRun: DEFAULTS.people.slackAutoSyncMaxEntriesPerRun,
+    },
     todos: { maxOpen: DEFAULTS.people.defaultTodosMaxOpen },
     learning: DEFAULT_LEARNING,
 };
@@ -573,7 +577,7 @@ function resolvePeople(value, ooda) {
     const whispererRecord = checkedConfig(people.whisperer ?? {}, ["enabled", "maxChars", "siblingChatTypes"], "people.whisperer");
     const whispererEnabled = boolean(whispererRecord.enabled, false, "unblock-memory people.whisperer.enabled");
     const todosRecord = checkedConfig(people.todos ?? {}, ["maxOpen"], "people.todos");
-    const directory = checkedConfig(people.slackDirectory === undefined ? {} : people.slackDirectory, ["maxEntriesPerRun"], "people.slackDirectory");
+    const directory = checkedConfig(people.slackDirectory === undefined ? {} : people.slackDirectory, ["maxEntriesPerRun", "autoSyncIntervalMinutes", "autoSyncMaxEntriesPerRun"], "people.slackDirectory");
     return {
         enabled,
         learning: resolvePeopleLearning(people.learning, enabled && whispererEnabled),
@@ -587,7 +591,11 @@ function resolvePeople(value, ooda) {
         todos: {
             maxOpen: integer(todosRecord.maxOpen, DEFAULT_PEOPLE_CONFIG.todos.maxOpen, "people.todos.maxOpen"),
         },
-        slackDirectory: { maxEntriesPerRun: integer(directory.maxEntriesPerRun, DEFAULTS.people.slackMaxEntriesPerRun, "people.slackDirectory.maxEntriesPerRun") },
+        slackDirectory: {
+            maxEntriesPerRun: integer(directory.maxEntriesPerRun, DEFAULTS.people.slackMaxEntriesPerRun, "people.slackDirectory.maxEntriesPerRun"),
+            autoSyncIntervalMinutes: integer(directory.autoSyncIntervalMinutes, DEFAULTS.people.slackAutoSyncIntervalMinutes, "people.slackDirectory.autoSyncIntervalMinutes"),
+            autoSyncMaxEntriesPerRun: integer(directory.autoSyncMaxEntriesPerRun, DEFAULTS.people.slackAutoSyncMaxEntriesPerRun, "people.slackDirectory.autoSyncMaxEntriesPerRun"),
+        },
     };
 }
 function resolveEventsTools(value, corpora, ooda) {

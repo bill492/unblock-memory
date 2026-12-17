@@ -392,6 +392,7 @@ function instance(host, settings, diagnostics) {
         transcriptSource: env.transcriptSource, transcriptDbForAgent: () => env.transcriptSource.dbPath,
         workspaceDirForAgent: () => env.workspaceDir, listAgents: () => [env.agentId], dbPathForAgent,
         openWorkStore: dbPath => new WorkStore(dbPath), createRunner: () => runner, peopleInventory: () => peopleInventory,
+        slackDirectory: () => oodaSlackDirectory(host),
         memory: () => ({
             getMemorySearchManager: params => runtime.getMemorySearchManager(params),
             analysisExecutable: !!config.analysis.executable,

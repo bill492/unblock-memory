@@ -129,6 +129,7 @@ export function registerUnblockMemory(api) {
         pluginConfig: config,
         createRunner: () => config.steward.enabled ? stewardRunner() : undefined,
         memory: () => stewardMemory,
+        slackDirectory: cfg => createOpenClawSlackDirectory({ getConfig: () => cfg }),
         shutdownGraceMs: config.steward.shutdownGraceMs,
     });
     if (api.registrationMode === "cli-metadata") {

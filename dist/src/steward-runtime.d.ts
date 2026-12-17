@@ -6,6 +6,7 @@ import { type DeepThoughtDeps } from "./deep-thought.js";
 import { type FleetCommonsSyncResult } from "./fleet-commons.js";
 import type { SkillCatalogEntry } from "./manager.js";
 import { type OutcomeLedgerPassResult } from "./outcome-ledger.js";
+import { type SlackDirectoryReader } from "./people-directory.js";
 import { type SkillSource } from "./skill-proposals-store.js";
 import { type CaptainsLogPassResult } from "./steward-captains-log.js";
 import type { StewardConfig } from "./steward-config.js";
@@ -83,6 +84,8 @@ export type StewardRuntimeOptions = {
     transcriptSource?: TranscriptSourceDescriptor;
     timezone?: string;
     peopleInventory?(cfg: OpenClawConfig, agentId: string): PeopleInventoryContext | undefined;
+    /** Optional Slack directory reader used to refresh stale/`is_bot IS NULL` identities before People Learning. */
+    slackDirectory?(cfg: OpenClawConfig | undefined, agentId: string): SlackDirectoryReader | undefined;
     shutdownGraceMs?: number;
     /** The owning host closes (rather than replacing) its service only after all admitted work settles. */
     drainOnStop?: boolean;

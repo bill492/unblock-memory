@@ -126,6 +126,8 @@ export type UnblockMemoryConfig = {
         };
         slackDirectory?: {
             maxEntriesPerRun: number;
+            autoSyncIntervalMinutes: number;
+            autoSyncMaxEntriesPerRun: number;
         };
         todos: {
             maxOpen: number;

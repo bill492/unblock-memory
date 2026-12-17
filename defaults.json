@@ -158,6 +158,8 @@
     "slackApiUrl": "https://slack.com/api/users.list",
     "slackTimeoutMs": 30000,
     "slackMaxEntriesPerRun": 200,
+    "slackAutoSyncIntervalMinutes": 1440,
+    "slackAutoSyncMaxEntriesPerRun": 0,
     "slackTokenMaxChars": 10000,
     "slackIdMaxChars": 200,
     "slackHandleMaxChars": 200,

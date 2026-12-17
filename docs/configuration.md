@@ -580,6 +580,8 @@ contract; these tables explain their effects.
 | `people.whisperer.maxChars` | `1200` | Positive character budget for injected context and primer drafts. Blurbs still have a 70-word ceiling. |
 | `people.todos.maxOpen` | `1000` | Positive open data-quality todo limit with overflow accounting |
 | `people.slackDirectory.maxEntriesPerRun` | `200` | `0` follows all remaining Slack directory pages. Pass a returned `nextCursor` as `cursor` with the same account to resume. |
+| `people.slackDirectory.autoSyncIntervalMinutes` | `1440` | How often Steward automatically refreshes Slack directory metadata (`is_bot`, deactivation, display names) before People Learning passes so `people_interactions` never stalls on `is_bot IS NULL`. `0` disables automatic directory sync. |
+| `people.slackDirectory.autoSyncMaxEntriesPerRun` | `0` | Maximum Slack directory entries fetched per automatic Steward refresh (`0` = all pages). |
 | `people.learning.enabled` | Follows People Whisperer | Private nightly learning and complete weekly validation; [configuration, migration and rollout](people-learning.md) |
 | `people.learning.nightlySchedule` | `10 3 * * *` | Previous completed local day, all conversation types |
 | `people.learning.weeklySchedule` | `0 4 * * 0` | Every assertion for people active in the completed local week, plus legacy bootstrap |

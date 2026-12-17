@@ -1043,7 +1043,17 @@
               "maxEntriesPerRun": {
                 "type": "integer",
                 "minimum": 0,
-                "description": "Maximum entries per sync run; 0 follows all remaining pages."
+                "description": "Maximum entries per manual sync tool call; 0 follows all remaining pages."
+              },
+              "autoSyncIntervalMinutes": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "How often Steward refreshes Slack directory metadata (is_bot, deactivation, display names) before People Learning passes. 0 disables automatic directory sync."
+              },
+              "autoSyncMaxEntriesPerRun": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Maximum Slack directory entries per automatic Steward refresh; 0 follows all pages."
               }
             }
           },

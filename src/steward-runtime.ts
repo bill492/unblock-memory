@@ -18,6 +18,8 @@ import type { SkillCatalogEntry } from "./manager.js";
 import { CRYSTAL_TIERS, listCrystals, MemoryCrystalsStore, summarizeCrystals } from "./memory-crystals.js";
 import { hasMemoryTable, openMemoryPreview, tableExists } from "./memory-database.js";
 import { OUTCOME_LEDGER_KIND, runOutcomeLedgerPass, summarizeOutcomeMetrics, type OutcomeLedgerPassResult } from "./outcome-ledger.js";
+import { PeopleStore, peopleStoreOptions } from "./people-database.js";
+import { syncStaleSlackDirectories, type SlackAutoSyncAttempt, type SlackDirectoryReader } from "./people-directory.js";
 import { responseCohort } from "./response-audit.js";
 import { resolveTimezone } from "./session-projector.js";
 import {
@@ -139,6 +141,8 @@ export type StewardRuntimeOptions = {
   transcriptSource?: TranscriptSourceDescriptor;
   timezone?: string;
   peopleInventory?(cfg: OpenClawConfig, agentId: string): PeopleInventoryContext | undefined;
+  /** Optional Slack directory reader used to refresh stale/`is_bot IS NULL` identities before People Learning. */
+  slackDirectory?(cfg: OpenClawConfig | undefined, agentId: string): SlackDirectoryReader | undefined;
   shutdownGraceMs?: number;
   /** The owning host closes (rather than replacing) its service only after all admitted work settles. */
   drainOnStop?: boolean;
@@ -477,6 +481,7 @@ export function createStewardRuntime(api: Pick<OpenClawPluginApi, "config" | "on
   const lastCrystalsResults = new Map<string, CrystalsPassResult>();
   const lastOvernightResults = new Map<string, OvernightThinkingPassResult>();
   const lastSkillsResults = new Map<string, StewardSkillsPassResult>();
+  const slackAutoSyncAttempts = new Map<string, SlackAutoSyncAttempt>();
   const outcomeLedger = options.config.outcomeLedger;
   const expectations = options.config.expectations;
   const crystals = options.config.crystals;
@@ -533,8 +538,31 @@ export function createStewardRuntime(api: Pick<OpenClawPluginApi, "config" | "on
         return save(lastExpectationsResults, await runExpectationsPass(expectationsPassOptions(
           expectations, { ...common, timezone, syntheticInput, transcriptSource, onResolved: options.onExpectationsResolved }, runner, () => transcriptDbForAgent(api.config, agentId),
         )));
-      case PEOPLE_SHADOW_KIND:
+      case PEOPLE_SHADOW_KIND: {
         if (!runner) break;
+        const peopleCfg = options.pluginConfig?.people;
+        if (peopleCfg?.enabled && options.slackDirectory) {
+          const reader = options.slackDirectory(api.config, agentId);
+          if (reader) {
+            const dirCfg = peopleCfg.slackDirectory;
+            try {
+              await syncStaleSlackDirectories({
+                db: store.db,
+                dbPath,
+                openPeopleStore: () => new PeopleStore(dbPath, peopleStoreOptions(peopleCfg)),
+                reader,
+                intervalMinutes: dirCfg?.autoSyncIntervalMinutes ?? DEFAULTS.people.slackAutoSyncIntervalMinutes,
+                maxEntriesPerRun: dirCfg?.autoSyncMaxEntriesPerRun ?? DEFAULTS.people.slackAutoSyncMaxEntriesPerRun,
+                attemptedAt: slackAutoSyncAttempts,
+                signal,
+                warn: message => api.logger.warn(message),
+              });
+            } catch (error) {
+              if (!signal.aborted) api.logger.warn(`unblock-memory slack directory auto-sync (${agentId}): ${error instanceof Error ? error.message : String(error)}`);
+            }
+            signal.throwIfAborted();
+          }
+        }
         return save(lastResults, await runPeopleShadowPass({
           ...common, dbPath, runner, mode: options.config.peopleShadow.mode,
           inventoryContext: options.peopleInventory?.(api.config, agentId),
@@ -547,6 +575,7 @@ export function createStewardRuntime(api: Pick<OpenClawPluginApi, "config" | "on
           includeResponseAudit: options.config.peopleShadow.includeResponseAudit, maxItems: options.config.peopleShadow.maxItemsPerRun,
           timeoutMs: options.config.peopleShadow.timeoutMs, maxStrikes: options.config.work.maxStrikes,
         }));
+      }
       case CAPTAINS_LOG_KIND: {
         try {
           if ((manual || options.config.captainsLog.enabled) && runner) {

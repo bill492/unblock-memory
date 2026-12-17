@@ -130,7 +130,7 @@ export type UnblockMemoryConfig = {
   people: {
     enabled: boolean;
     whisperer: { enabled: boolean; maxChars: number; siblingChatTypes: readonly ChatType[] };
-    slackDirectory?: { maxEntriesPerRun: number };
+    slackDirectory?: { maxEntriesPerRun: number; autoSyncIntervalMinutes: number; autoSyncMaxEntriesPerRun: number };
     todos: { maxOpen: number };
     learning: PeopleLearningConfig;
   };
@@ -199,7 +199,11 @@ export type UnblockMemoryConfig = {
 export const DEFAULT_PEOPLE_CONFIG: UnblockMemoryConfig["people"] = {
   enabled: false,
   whisperer: { enabled: false, maxChars: DEFAULTS.people.defaultWhispererMaxChars, siblingChatTypes: ["direct"] },
-  slackDirectory: { maxEntriesPerRun: DEFAULTS.people.slackMaxEntriesPerRun },
+  slackDirectory: {
+    maxEntriesPerRun: DEFAULTS.people.slackMaxEntriesPerRun,
+    autoSyncIntervalMinutes: DEFAULTS.people.slackAutoSyncIntervalMinutes,
+    autoSyncMaxEntriesPerRun: DEFAULTS.people.slackAutoSyncMaxEntriesPerRun,
+  },
   todos: { maxOpen: DEFAULTS.people.defaultTodosMaxOpen },
   learning: DEFAULT_LEARNING,
 };
@@ -778,7 +782,7 @@ function resolvePeople(value: unknown, ooda: boolean): UnblockMemoryConfig["peop
   const whispererEnabled = boolean(whispererRecord.enabled, false, "unblock-memory people.whisperer.enabled");
   const todosRecord = checkedConfig(people.todos ?? {}, ["maxOpen"], "people.todos");
   const directory = checkedConfig(people.slackDirectory === undefined ? {} : people.slackDirectory,
-    ["maxEntriesPerRun"], "people.slackDirectory");
+    ["maxEntriesPerRun", "autoSyncIntervalMinutes", "autoSyncMaxEntriesPerRun"], "people.slackDirectory");
 
   return {
     enabled,
@@ -793,8 +797,14 @@ function resolvePeople(value: unknown, ooda: boolean): UnblockMemoryConfig["peop
     todos: {
       maxOpen: integer(todosRecord.maxOpen, DEFAULT_PEOPLE_CONFIG.todos.maxOpen, "people.todos.maxOpen"),
     },
-    slackDirectory: { maxEntriesPerRun: integer(directory.maxEntriesPerRun, DEFAULTS.people.slackMaxEntriesPerRun,
-      "people.slackDirectory.maxEntriesPerRun") },
+    slackDirectory: {
+      maxEntriesPerRun: integer(directory.maxEntriesPerRun, DEFAULTS.people.slackMaxEntriesPerRun,
+        "people.slackDirectory.maxEntriesPerRun"),
+      autoSyncIntervalMinutes: integer(directory.autoSyncIntervalMinutes, DEFAULTS.people.slackAutoSyncIntervalMinutes,
+        "people.slackDirectory.autoSyncIntervalMinutes"),
+      autoSyncMaxEntriesPerRun: integer(directory.autoSyncMaxEntriesPerRun, DEFAULTS.people.slackAutoSyncMaxEntriesPerRun,
+        "people.slackDirectory.autoSyncMaxEntriesPerRun"),
+    },
   };
 }
 

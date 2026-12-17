@@ -165,6 +165,8 @@ export declare const DEFAULTS: ReadonlyDefaults<{
         slackApiUrl: string;
         slackTimeoutMs: number;
         slackMaxEntriesPerRun: number;
+        slackAutoSyncIntervalMinutes: number;
+        slackAutoSyncMaxEntriesPerRun: number;
         slackTokenMaxChars: number;
         slackIdMaxChars: number;
         slackHandleMaxChars: number;

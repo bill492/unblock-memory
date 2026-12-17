@@ -64,6 +64,8 @@ import { buildNodeBriefSnapshot, buildNodeTelemetrySnapshot, formatPrometheusMet
 import { CRYSTAL_TIERS, listCrystals, MemoryCrystalsStore, summarizeCrystals } from "./memory-crystals.js";
 import { hasMemoryTable, openMemoryPreview, tableExists } from "./memory-database.js";
 import { OUTCOME_LEDGER_KIND, runOutcomeLedgerPass, summarizeOutcomeMetrics } from "./outcome-ledger.js";
+import { PeopleStore, peopleStoreOptions } from "./people-database.js";
+import { syncStaleSlackDirectories } from "./people-directory.js";
 import { responseCohort } from "./response-audit.js";
 import { resolveTimezone } from "./session-projector.js";
 import { applyApprovedProposal, listSkillProposals, reviewSkillProposal, SKILL_PROPOSAL_KINDS, SKILL_PROPOSAL_STATUSES, SkillProposalError, summarizeSkillProposals, } from "./skill-proposals-store.js";
@@ -397,6 +399,7 @@ export function createStewardRuntime(api, options) {
     const lastCrystalsResults = new Map();
     const lastOvernightResults = new Map();
     const lastSkillsResults = new Map();
+    const slackAutoSyncAttempts = new Map();
     const outcomeLedger = options.config.outcomeLedger;
     const expectations = options.config.expectations;
     const crystals = options.config.crystals;
@@ -448,9 +451,34 @@ export function createStewardRuntime(api, options) {
                 }));
             case EXPECTATIONS_KIND:
                 return save(lastExpectationsResults, await runExpectationsPass(expectationsPassOptions(expectations, { ...common, timezone, syntheticInput, transcriptSource, onResolved: options.onExpectationsResolved }, runner, () => transcriptDbForAgent(api.config, agentId))));
-            case PEOPLE_SHADOW_KIND:
+            case PEOPLE_SHADOW_KIND: {
                 if (!runner)
                     break;
+                const peopleCfg = options.pluginConfig?.people;
+                if (peopleCfg?.enabled && options.slackDirectory) {
+                    const reader = options.slackDirectory(api.config, agentId);
+                    if (reader) {
+                        const dirCfg = peopleCfg.slackDirectory;
+                        try {
+                            await syncStaleSlackDirectories({
+                                db: store.db,
+                                dbPath,
+                                openPeopleStore: () => new PeopleStore(dbPath, peopleStoreOptions(peopleCfg)),
+                                reader,
+                                intervalMinutes: dirCfg?.autoSyncIntervalMinutes ?? DEFAULTS.people.slackAutoSyncIntervalMinutes,
+                                maxEntriesPerRun: dirCfg?.autoSyncMaxEntriesPerRun ?? DEFAULTS.people.slackAutoSyncMaxEntriesPerRun,
+                                attemptedAt: slackAutoSyncAttempts,
+                                signal,
+                                warn: message => api.logger.warn(message),
+                            });
+                        }
+                        catch (error) {
+                            if (!signal.aborted)
+                                api.logger.warn(`unblock-memory slack directory auto-sync (${agentId}): ${error instanceof Error ? error.message : String(error)}`);
+                        }
+                        signal.throwIfAborted();
+                    }
+                }
                 return save(lastResults, await runPeopleShadowPass({
                     ...common, dbPath, runner, mode: options.config.peopleShadow.mode,
                     inventoryContext: options.peopleInventory?.(api.config, agentId),
@@ -463,6 +491,7 @@ export function createStewardRuntime(api, options) {
                     includeResponseAudit: options.config.peopleShadow.includeResponseAudit, maxItems: options.config.peopleShadow.maxItemsPerRun,
                     timeoutMs: options.config.peopleShadow.timeoutMs, maxStrikes: options.config.work.maxStrikes,
                 }));
+            }
             case CAPTAINS_LOG_KIND: {
                 try {
                     if ((manual || options.config.captainsLog.enabled) && runner) {

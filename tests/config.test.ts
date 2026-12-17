@@ -255,7 +255,7 @@ test("keeps PeopleSQL off by default and validates its bounded controls", () => 
       whisperer: { enabled: true, maxChars: 800, siblingChatTypes: ["direct"] },
       todos: { maxOpen: 20 },
       learning: { ...DEFAULT_PEOPLE_CONFIG.learning, enabled: true },
-      slackDirectory: { maxEntriesPerRun: 200 },
+      slackDirectory: { maxEntriesPerRun: 200, autoSyncIntervalMinutes: 1440, autoSyncMaxEntriesPerRun: 0 },
     },
   );
   assert.throws(() => resolveConfig({ people: true }), /people must be an object/);

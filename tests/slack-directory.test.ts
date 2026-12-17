@@ -6,6 +6,7 @@ import { resolveConfig } from "../src/config.js";
 import { DEFAULTS } from "../src/defaults.js";
 import { primePersonDossier } from "../src/people-primer.js";
 import { PeopleStore } from "../src/people-store.js";
+import { syncStaleSlackDirectories, type SlackAutoSyncAttempt } from "../src/people-directory.js";
 import { createOpenClawSlackDirectory, syncSlackDirectory } from "../src/slack-directory.js";
 import { tempDir } from "./helpers/temp-dir.js";
 
@@ -388,4 +389,88 @@ test("syncSlackDirectory yields during mid-page failures so queued cancellation 
     /stop now/u,
   );
   assert.ok(attempted <= 2, `expected cancellation to stop after first failed write, got ${attempted}`);
+});
+
+test("syncStaleSlackDirectories backfills NULL is_bot once, respects cooldown with residual NULLs, refreshes when stale, and backs off on errors", async t => {
+  const root = await tempDir(t, "unblock-memory-slack-autosync-");
+  const dbPath = join(root, "unblock-memory.sqlite");
+  const seed = new PeopleStore(dbPath, { maxOpenTodos: 10, maxBlurbChars: 1200 });
+  // U_HUMAN lacks is_bot (NULL) and has never synced; U_EXTERNAL is an external user absent from users.list.
+  seed.upsertIdentity({ provider: "slack", accountScope: "default", externalId: "U_HUMAN", displayName: "Morgan" });
+  seed.upsertIdentity({ provider: "slack", accountScope: "default", externalId: "U_PAGE2", displayName: "Sam" });
+  seed.upsertIdentity({ provider: "slack", accountScope: "default", externalId: "U_EXTERNAL", displayName: "External" });
+  seed.close();
+
+  const db = new DatabaseSync(dbPath);
+  t.after(() => db.close());
+
+  let nowMs = Date.parse("2026-12-17T06:00:00.000Z");
+  const calls: Array<{ accountId: string; limit: number }> = [];
+  let failOnPage2 = false;
+  const reader = {
+    async listUsers({ accountId, limit, onPage }: Parameters<Parameters<typeof syncSlackDirectory>[0]["reader"]["listUsers"]>[0]) {
+      calls.push({ accountId, limit });
+      const page1 = [{ id: "U_HUMAN", name: "Morgan", isBot: false, isDeactivated: false }];
+      const page2 = [{ id: "U_PAGE2", name: "Sam", isBot: false, isDeactivated: false }];
+      if (onPage) {
+        await onPage(page1);
+        if (failOnPage2) throw new Error("Slack temporary 429 on page 2");
+        await onPage(page2);
+        return { entries: [], nextCursor: null };
+      }
+      if (failOnPage2) throw new Error("Slack temporary 429 on page 2");
+      return { entries: [...page1, ...page2], nextCursor: null };
+    },
+  };
+  const attemptedAt = new Map<string, SlackAutoSyncAttempt>();
+  const warnings: string[] = [];
+  const run = (intervalMinutes = 1440) => syncStaleSlackDirectories({
+    db, dbPath,
+    openPeopleStore: () => new PeopleStore(dbPath, { maxOpenTodos: 10, maxBlurbChars: 1200 }),
+    reader, intervalMinutes, maxEntriesPerRun: 0, attemptedAt, now: () => nowMs,
+    warn: msg => warnings.push(msg),
+  });
+
+  // 1. Disabled when intervalMinutes === 0.
+  assert.equal((await run(0)).accountsSynced, 0);
+  assert.equal(calls.length, 0);
+
+  // 2. First pass fails partway after writing page 1 (which stamps last_synced_at).
+  failOnPage2 = true;
+  const partialFail = await run(1440);
+  assert.equal(partialFail.accountsSynced, 0);
+  assert.equal(partialFail.failed, 1);
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0]!, /Slack temporary 429 on page 2/);
+  const afterPartial = new PeopleStore(dbPath, { maxOpenTodos: 10, maxBlurbChars: 1200 });
+  assert.equal(afterPartial.findIdentity("slack", "default", "U_HUMAN")?.isBot, false, "page 1 persisted");
+  assert.equal(afterPartial.findIdentity("slack", "default", "U_PAGE2")?.isBot, null, "page 2 still NULL after mid-sync 429");
+  afterPartial.close();
+
+  // 3. 30m after mid-page failure: still backed off.
+  failOnPage2 = false;
+  nowMs += 30 * 60_000;
+  assert.equal((await run(1440)).accountsSynced, 0);
+  assert.equal(calls.length, 1);
+
+  // 4. 65m after mid-page failure: retries even though page 1 stamped fresh MAX(last_synced_at), backfilling U_PAGE2.
+  nowMs += 35 * 60_000;
+  const recovered = await run(1440);
+  assert.equal(recovered.accountsSynced, 1);
+  assert.deepEqual(calls, [{ accountId: "default", limit: 0 }, { accountId: "default", limit: 0 }]);
+  const check = new PeopleStore(dbPath, { maxOpenTodos: 10, maxBlurbChars: 1200 });
+  assert.equal(check.findIdentity("slack", "default", "U_HUMAN")?.isBot, false);
+  assert.equal(check.findIdentity("slack", "default", "U_PAGE2")?.isBot, false);
+  assert.equal(check.findIdentity("slack", "default", "U_EXTERNAL")?.isBot, null);
+  check.close();
+
+  // 5. Immediate follow-up pass 1h later is skipped even though U_EXTERNAL still has is_bot IS NULL.
+  nowMs += 60 * 60_000;
+  assert.equal((await run(1440)).accountsSynced, 0);
+  assert.equal(calls.length, 2);
+
+  // 6. After 24h, stale directory refreshes cleanly.
+  nowMs += 24 * 60 * 60_000;
+  assert.equal((await run(1440)).accountsSynced, 1);
+  assert.equal(calls.length, 3);
 });
