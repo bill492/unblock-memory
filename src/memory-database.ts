@@ -1,5 +1,6 @@
 import { DEFAULTS } from "./defaults.js";
-import { closeSync, constants, fchmodSync, lstatSync, mkdirSync, openSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { chmodSync, linkSync, lstatSync, mkdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
@@ -76,9 +77,19 @@ function enableWal(db: DatabaseSync, busyTimeoutMs: number): void {
 /** Separate domain stores share settings, not a monolithic data-access API. */
 export function openMemoryDatabase(path: string, { busyTimeoutMs = DEFAULTS.sqlite.mainBusyTimeoutMs } = {}): DatabaseSync {
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-  requireRegularFile(path);
-  const descriptor = openSync(path, constants.O_CREAT | constants.O_APPEND | constants.O_WRONLY | constants.O_NOFOLLOW, 0o600);
-  try { fchmodSync(descriptor, 0o600); } finally { closeSync(descriptor); }
+  // POSIX close on ANY descriptor for this inode drops every SQLite record lock
+  // held by this process. Publish a closed, private file without replacing a
+  // concurrent creator. Never open the published inode outside SQLite.
+  if (!lstatSync(path, { throwIfNoEntry: false })) {
+    const temp = join(dirname(path), `.memory-${randomUUID()}.tmp`);
+    writeFileSync(temp, "", { flag: "wx", mode: 0o600 });
+    try { linkSync(temp, path); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
+    finally { unlinkSync(temp); }
+  }
+  const file = lstatSync(path);
+  if (!file.isFile()) throw new Error("Memory database must be a regular file, not a symlink");
+  if ((file.mode & 0o7777) !== 0o600) chmodSync(path, 0o600);
   const db = new DatabaseSync(path);
   try {
     db.exec(`PRAGMA busy_timeout=${busyTimeoutMs}`);
